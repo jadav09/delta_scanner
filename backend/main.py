@@ -13,7 +13,9 @@ from types import MethodType
 from typing import Any
 
 import httpx
-from Tradehull_Delta_Exchange import Tradehull
+import hashlib
+import hmac
+import json
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
@@ -26,7 +28,7 @@ BASE_URLS = {
 }
 RESOLUTIONS = {"1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "1d", "1w"}
 credentials: dict[str, str] | None = None
-trade_client: Tradehull | None = None
+trade_client: DeltaRESTClient | None = None
 trade_lock = threading.Lock()
 order_submission_lock = asyncio.Lock()
 
@@ -39,6 +41,7 @@ scan_config: dict[str, Any] = {}
 auto_execution: dict[str, Any] = {"armed": False, "quantity": 1, "leverage": 10, "stop_loss_pct": 1.0, "target_pct": 2.0}
 last_auto_candle: dict[str, int] = {}
 auto_inflight_symbols: set[str] = set()
+auto_retry_after: dict[str, float] = {}
 auto_tasks: set[asyncio.Task] = set()
 latest: dict[str, Any] = {"running": False, "rows": [], "timestamp": None, "error": None}
 
@@ -51,10 +54,9 @@ class Credentials(BaseModel):
 
 class Settings(BaseModel):
     symbols: list[str] = Field(min_length=1, max_length=40)
-    rsi_period: int = Field(default=14, ge=2, le=100)
-    macd_fast: int = Field(default=12, ge=2, le=100)
-    macd_slow: int = Field(default=26, ge=3, le=200)
-    macd_signal: int = Field(default=9, ge=2, le=50)
+    ema_period: int = Field(default=21, ge=2, le=200)
+    supertrend_atr_period: int = Field(default=50, ge=2, le=200)
+    supertrend_multiplier: float = Field(default=3.0, gt=0, le=20)
     timeframe: str = "5m"
 
 
@@ -107,28 +109,123 @@ async def delta_server_clock_offset(base_url: str) -> float:
     return offset
 
 
-def use_ipv4_for_tradehull(client: Tradehull, server_clock_offset: float) -> None:
-    """Use IPv4 and Delta's verified server time for Tradehull signed requests."""
-    api = client._api
-    original_auth_headers = api._auth_headers
+class DeltaRESTClient:
+    """Direct Delta REST client. This initial version supports read-only calls."""
 
-    def delta_clock_auth_headers(self, method, path, query_string, payload):
-        headers = original_auth_headers(method, path, query_string, payload)
-        timestamp = str(int(time.time() + server_clock_offset))
-        signature_data = method.upper() + timestamp + path + query_string + payload
-        signature = self._generate_signature(self.api_secret, signature_data)
-        headers.update({"timestamp": timestamp, "signature": signature})
-        return headers
+    def __init__(self, api_key: str, api_secret: str, base_url: str,
+                 server_clock_offset: float = 0.0):
+        self.api_key = api_key
+        self.api_secret = api_secret
+        self.base_url = base_url.rstrip("/")
+        self.server_clock_offset = server_clock_offset
+        transport = httpx.HTTPTransport(local_address="0.0.0.0", retries=1)
+        self.session = httpx.Client(
+            transport=transport,
+            timeout=12.0,
+            headers={
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+                "User-Agent": "JadavCharts-DeltaScanner/1.0",
+            },
+        )
 
-    api._auth_headers = MethodType(delta_clock_auth_headers, api)
+    def _refresh_server_clock_offset(self):
+        started = time.time()
+        response = self.session.get(
+            self.base_url + "/v2/products/ETHUSD",
+            headers={"Cache-Control": "no-cache"},
+        )
+        response.raise_for_status()
+        finished = time.time()
 
-    async def ensure_ipv4_session(self):
-        if self._session is None or self._session.closed:
-            connector = aiohttp.TCPConnector(family=socket.AF_INET)
-            self._session = aiohttp.ClientSession(timeout=self.timeout, connector=connector)
-        return self._session
+        date_header = response.headers.get("date")
+        if not date_header:
+            raise RuntimeError("Delta server did not provide a Date header.")
 
-    api._ensure_session = MethodType(ensure_ipv4_session, api)
+        server_epoch = parsedate_to_datetime(date_header).timestamp()
+        offset = server_epoch - ((started + finished) / 2)
+
+        if abs(offset) > 86400:
+            raise RuntimeError("Delta server clock differs by more than 24 hours.")
+
+        self.server_clock_offset = offset
+
+    def _private_request(self, method: str, path: str,
+                         payload: dict | None = None,
+                         params: dict | None = None):
+        self._refresh_server_clock_offset()
+        method = method.upper()
+        query_string = ""
+        if params:
+            from urllib.parse import urlencode
+            query_string = "?" + urlencode(params, doseq=True)
+
+        body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False) if payload is not None else ""
+        timestamp = str(int(time.time() + self.server_clock_offset))
+        sign_text = method + timestamp + path + query_string + body
+        signature = hmac.new(
+            self.api_secret.encode("utf-8"),
+            sign_text.encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+
+        headers = {
+            "api-key": self.api_key,
+            "signature": signature,
+            "timestamp": timestamp,
+            "User-Agent": "python-rest-client",
+        }
+        response = self.session.request(
+            method,
+            self.base_url + path + query_string,
+            content=body if body else None,
+            headers=headers,
+        )
+        if not response.is_success:
+            try:
+                error_details = response.json()
+            except Exception:
+                error_details = response.text
+            raise RuntimeError(
+                f"Delta HTTP {response.status_code}: {str(error_details)[:500]}"
+            )
+        data = response.json()
+        if isinstance(data, dict) and data.get("success") is False:
+            error = data.get("error") or data.get("message") or "Delta API request failed"
+            raise RuntimeError(str(error)[:300])
+        return data
+
+    def get_open_positions(self):
+        data = self._private_request("GET", "/v2/positions/margined")
+        result = data.get("result", []) if isinstance(data, dict) else []
+        if isinstance(result, dict):
+            result = result.get("positions", [])
+        return result if isinstance(result, list) else []
+
+    def get_position(self, product_id: int):
+        # Delta documents /v2/positions as the real-time position endpoint;
+        # /positions/margined can lag a fill by up to 10 seconds.
+        data = self._private_request("GET", "/v2/positions", params={"product_id": product_id})
+        result = data.get("result") if isinstance(data, dict) else None
+        return result if isinstance(result, dict) else {}
+
+    def get_wallet_balance(self):
+        data = self._private_request("GET", "/v2/wallet/balances")
+        result = data.get("result", []) if isinstance(data, dict) else []
+        if isinstance(result, dict):
+            result = result.get("balances", [])
+        return {"balances": result if isinstance(result, list) else []}
+
+    def get_order(self, order_id: str | int):
+        """Fetch the latest exchange-side order state, including attached brackets."""
+        data = self._private_request("GET", f"/v2/orders/{order_id}")
+        result = data.get("result") if isinstance(data, dict) else None
+        if not isinstance(result, dict):
+            raise RuntimeError(f"Delta returned no order details for order {order_id}.")
+        return result
+
+    def close(self):
+        self.session.close()
 
 
 def delta_http_transport() -> httpx.AsyncHTTPTransport:
@@ -143,21 +240,6 @@ async def run_trade_call(function, *args, **kwargs):
     return await asyncio.to_thread(invoke)
 
 
-def _rsi(values: list[float], period: int) -> float:
-    changes = [values[i] - values[i - 1] for i in range(1, len(values))]
-    if len(changes) < period:
-        return 50.0
-    sample = changes[:period]
-    gains = sum(max(v, 0) for v in sample) / period
-    losses = sum(max(-v, 0) for v in sample) / period
-    for change in changes[period:]:
-        gains = (gains * (period - 1) + max(change, 0)) / period
-        losses = (losses * (period - 1) + max(-change, 0)) / period
-    if losses == 0:
-        return 100.0 if gains else 50.0
-    return 100 - 100 / (1 + gains / losses)
-
-
 def _ema_series(values: list[float], period: int) -> list[float]:
     alpha = 2 / (period + 1)
     result = values[0]
@@ -168,44 +250,49 @@ def _ema_series(values: list[float], period: int) -> list[float]:
     return series
 
 
-def _adx(candles: list[dict[str, Any]], period: int = 14) -> float:
-    """Return Wilder's 14-period Average Directional Index."""
+def _supertrend(candles: list[dict[str, Any]], period: int, multiplier: float) -> tuple[float, str]:
+    """Return the latest Supertrend line and direction using Wilder ATR."""
     true_ranges: list[float] = []
-    plus_dm: list[float] = []
-    minus_dm: list[float] = []
-    for index in range(1, len(candles)):
-        high = float(candles[index]["high"])
-        low = float(candles[index]["low"])
-        previous_high = float(candles[index - 1]["high"])
-        previous_low = float(candles[index - 1]["low"])
-        previous_close = float(candles[index - 1]["close"])
-        up_move = high - previous_high
-        down_move = previous_low - low
-        true_ranges.append(max(high - low, abs(high - previous_close), abs(low - previous_close)))
-        plus_dm.append(up_move if up_move > down_move and up_move > 0 else 0.0)
-        minus_dm.append(down_move if down_move > up_move and down_move > 0 else 0.0)
+    for index, candle in enumerate(candles):
+        high = float(candle["high"])
+        low = float(candle["low"])
+        if index == 0:
+            true_ranges.append(high - low)
+        else:
+            previous_close = float(candles[index - 1]["close"])
+            true_ranges.append(max(high - low, abs(high - previous_close), abs(low - previous_close)))
 
-    if len(true_ranges) < 2 * period - 1:
-        return 0.0
+    if len(true_ranges) < period + 1:
+        raise ValueError("Not enough candle history for Supertrend")
 
-    smooth_tr = sum(true_ranges[:period])
-    smooth_plus = sum(plus_dm[:period])
-    smooth_minus = sum(minus_dm[:period])
-    dx_values: list[float] = []
-    for index in range(period - 1, len(true_ranges)):
-        if index >= period:
-            smooth_tr += true_ranges[index] - smooth_tr / period
-            smooth_plus += plus_dm[index] - smooth_plus / period
-            smooth_minus += minus_dm[index] - smooth_minus / period
-        plus_di = 100 * smooth_plus / smooth_tr if smooth_tr else 0.0
-        minus_di = 100 * smooth_minus / smooth_tr if smooth_tr else 0.0
-        di_sum = plus_di + minus_di
-        dx_values.append(100 * abs(plus_di - minus_di) / di_sum if di_sum else 0.0)
+    atr = sum(true_ranges[1:period + 1]) / period
+    middle = (float(candles[period]["high"]) + float(candles[period]["low"])) / 2
+    final_upper = middle + multiplier * atr
+    final_lower = middle - multiplier * atr
+    direction = 1
 
-    adx = sum(dx_values[:period]) / period
-    for dx in dx_values[period:]:
-        adx = (adx * (period - 1) + dx) / period
-    return adx
+    for index in range(period + 1, len(candles)):
+        atr = (atr * (period - 1) + true_ranges[index]) / period
+        candle = candles[index]
+        previous = candles[index - 1]
+        high, low = float(candle["high"]), float(candle["low"])
+        previous_close = float(previous["close"])
+        close = float(candle["close"])
+        midpoint = (high + low) / 2
+        basic_upper = midpoint + multiplier * atr
+        basic_lower = midpoint - multiplier * atr
+        next_upper = basic_upper if basic_upper < final_upper or previous_close > final_upper else final_upper
+        next_lower = basic_lower if basic_lower > final_lower or previous_close < final_lower else final_lower
+
+        if direction == 1 and close < next_lower:
+            direction = -1
+        elif direction == -1 and close > next_upper:
+            direction = 1
+
+        final_upper, final_lower = next_upper, next_lower
+
+    line = final_lower if direction == 1 else final_upper
+    return line, "Bullish" if direction == 1 else "Bearish"
 
 
 def classify(symbol: str, candles: list[dict[str, Any]], settings: Settings) -> dict[str, Any]:
@@ -214,16 +301,12 @@ def classify(symbol: str, candles: list[dict[str, Any]], settings: Settings) -> 
     current = candles[-1]
     previous = candles[-2]
     open_price, close = float(current["open"]), closes[-1]
-    rsi = _rsi(closes, settings.rsi_period)
-    candle = "Green" if close > open_price else "Red" if close < open_price else "Flat"
-    macd_fast = _ema_series(closes, settings.macd_fast)
-    macd_slow = _ema_series(closes, settings.macd_slow)
-    macd_line = [fast - slow for fast, slow in zip(macd_fast, macd_slow)]
-    macd_signal = _ema_series(macd_line, settings.macd_signal)
-    macd_value, signal_value = macd_line[-1], macd_signal[-1]
-    macd_previous, signal_previous = macd_line[-2], macd_signal[-2]
-    macd_cross = "Bullish" if macd_previous <= signal_previous and macd_value > signal_value else "Bearish" if macd_previous >= signal_previous and macd_value < signal_value else "None"
-    macd_state = "Bullish" if macd_value > signal_value else "Bearish" if macd_value < signal_value else "Neutral"
+
+    ema200 = _ema_series(closes, 200)[-1]
+    selected_ema = _ema_series(closes, settings.ema_period)[-1]
+    supertrend_value, supertrend_signal = _supertrend(
+        candles, settings.supertrend_atr_period, settings.supertrend_multiplier
+    )
 
     # Session VWAP uses UTC-day candles and volume-weighted typical prices.
     session_date = datetime.fromtimestamp(int(current["time"]), timezone.utc).date()
@@ -236,27 +319,43 @@ def classify(symbol: str, candles: list[dict[str, Any]], settings: Settings) -> 
     prev_volume = sum(float(item.get("volume", 0)) for item in previous_session)
     prev_vwap = (sum(((float(item["high"]) + float(item["low"]) + float(item["close"])) / 3) * float(item.get("volume", 0)) for item in previous_session) / prev_volume) if prev_volume else float(previous["close"])
     vwap_cross = "Above" if float(previous["close"]) <= prev_vwap and close > vwap else "Below" if float(previous["close"]) >= prev_vwap and close < vwap else "None"
-    # Evaluate every completed candle by its VWAP position, not only on a fresh cross.
     vwap_position = "Above" if close > vwap else "Below" if close < vwap else "At"
 
-    adx = _adx(candles)
-    if vwap_position == "Above" and 50 <= rsi <= 70 and macd_state == "Bullish" and adx >= 25:
+    # All conditions use the latest completed candle (the forming candle is removed in fetch_candles).
+    if close > vwap and close > ema200 and close > selected_ema and supertrend_signal == "Bullish":
         signal = "Buy"
-    elif vwap_position == "Below" and 30 <= rsi <= 40 and macd_state == "Bearish" and adx >= 25:
+    elif close < vwap and close < ema200 and close < selected_ema and supertrend_signal == "Bearish":
         signal = "Sell"
     else:
         signal = "Neutral"
-    return {"symbol": symbol, "candle_time": int(current["time"]), "close": close, "open": open_price, "rsi": round(rsi, 2), "vwap": round(vwap, 8),
-            "vwap_cross": vwap_cross, "vwap_position": vwap_position, "macd": round(macd_value, 8), "macd_signal": round(signal_value, 8),
-            "macd_cross": macd_cross, "macd_state": macd_state, "adx": round(adx, 2), "candle": candle, "momentum": round(macd_value - signal_value, 8),
-            "trend": "Up" if macd_value > signal_value else "Down" if macd_value < signal_value else "Flat", "signal": signal}
+
+    return {
+        "symbol": symbol,
+        "candle_time": int(current["time"]),
+        "close": close,
+        "open": open_price,
+        "vwap": round(vwap, 8),
+        "vwap_cross": vwap_cross,
+        "vwap_position": vwap_position,
+        "ema200": round(ema200, 8),
+        "selected_ema": round(selected_ema, 8),
+        "selected_ema_period": settings.ema_period,
+        "supertrend": round(supertrend_value, 8),
+        "supertrend_signal": supertrend_signal,
+        "supertrend_atr_period": settings.supertrend_atr_period,
+        "supertrend_multiplier": settings.supertrend_multiplier,
+        "volume": float(current.get("volume", 0)),
+        "candle": "Green" if close > open_price else "Red" if close < open_price else "Flat",
+        "signal": signal,
+    }
 
 
 async def fetch_candles(client: httpx.AsyncClient, base_url: str, symbol: str, settings: Settings) -> dict[str, Any]:
     now = int(time.time())
     seconds = {"1m": 60, "3m": 180, "5m": 300, "15m": 900, "30m": 1800, "1h": 3600,
                "2h": 7200, "4h": 14400, "6h": 21600, "1d": 86400, "1w": 604800}[settings.timeframe]
-    count = max(settings.macd_slow + settings.macd_signal * 3, settings.rsi_period) + 12
+    # Fetch ample history to warm up the 200 EMA and the 50-period Supertrend ATR.
+    count = max(600, settings.ema_period * 3, settings.supertrend_atr_period * 5) + 20
     response = await client.get(f"{base_url}/v2/history/candles", params={"resolution": settings.timeframe,
         "symbol": symbol, "start": now - count * seconds, "end": now}, timeout=12)
     response.raise_for_status()
@@ -264,8 +363,8 @@ async def fetch_candles(client: httpx.AsyncClient, base_url: str, symbol: str, s
     candles = payload.get("result", [])
     # Only use completed candles; evaluate their VWAP position at candle close.
     candles = [candle for candle in candles if int(candle["time"]) + seconds <= now]
-    if len(candles) < max(settings.macd_slow + settings.macd_signal, settings.rsi_period) + 2:
-        raise ValueError("Not enough candle history")
+    if len(candles) < max(200, settings.ema_period, settings.supertrend_atr_period + 2) + 2:
+        raise ValueError("Not enough candle history for EMA 200 and Supertrend")
     return classify(symbol, candles, settings)
 
 
@@ -306,12 +405,26 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title="Delta Signal Scanner", lifespan=lifespan)
-app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"], allow_methods=["*"], allow_headers=["*"])
+app.add_middleware(CORSMiddleware, allow_origins=[], allow_origin_regex=r"https?://(localhost|127\.0\.0\.1)(:\d+)?", allow_methods=["*"], allow_headers=["*"])
+
 
 
 @app.get("/api/status")
 async def status():
-    return {**latest, "connected": trade_client is not None, "execution": dict(auto_execution), "logs": activity_logs, "order_events": order_events, "position_tools_ready": True}
+    environment = (credentials or {}).get("environment")
+    account_connected = trade_client is not None and environment in BASE_URLS
+    return {
+        **latest,
+        "connected": trade_client is not None,
+        "execution": dict(auto_execution),
+        "trading_ready": bool(account_connected and latest.get("running")),
+        "logs": activity_logs,
+        "order_events": order_events,
+        "scan_settings": dict(scan_config.get("settings") or {}),
+        "scan_timeframe": (scan_config.get("settings") or {}).get("timeframe"),
+        "position_tools_ready": bool(account_connected),
+        "position_close_ready": False,
+    }
 
 
 @app.post("/api/execution/arm")
@@ -319,7 +432,15 @@ async def arm_auto_execution(body: AutoExecutionRequest):
     if not body.confirmed:
         raise HTTPException(400, "Acknowledge and confirm automated order execution first.")
     if trade_client is None:
-        raise HTTPException(401, "Connect a Delta account with trading permission first.")
+        raise HTTPException(401, "Connect a Delta account first.")
+    environment = (credentials or {}).get("environment", "")
+    if environment != "india":
+        raise HTTPException(
+            403,
+            "Auto execution is restricted to Delta Exchange India Production. Connect your India Production account and restart the scanner.",
+        )
+    if scan_config.get("environment") != environment:
+        raise HTTPException(409, "Restart the scanner after connecting to Delta India Production.")
     if not latest["running"]:
         raise HTTPException(409, "Start the market scanner before arming auto execution.")
     auto_execution.update({
@@ -347,35 +468,52 @@ async def disarm_auto_execution():
 @app.post("/api/connect")
 async def connect(body: Credentials):
     global credentials, trade_client
+
     if body.environment not in BASE_URLS:
         raise HTTPException(400, "Unknown Delta environment")
-    # Pasted credentials can accidentally include whitespace, which changes
-    # the HMAC signature and makes a valid key/secret pair look invalid.
+
     api_key = body.key.strip()
     api_secret = body.secret.strip()
     if not api_key or not api_secret:
-        raise HTTPException(400, "Enter both the API key and API secret without surrounding spaces")
-    # Keep the authenticated client in process memory and verify private read access.
+        raise HTTPException(400, "Enter both API key and API secret.")
+
     client = None
     try:
-        server_clock_offset = await delta_server_clock_offset(BASE_URLS[body.environment])
-        client = Tradehull(api_key=api_key, api_secret=api_secret, base_url=BASE_URLS[body.environment])
-        use_ipv4_for_tradehull(client, server_clock_offset)
+        base_url = BASE_URLS[body.environment]
+        server_clock_offset = await delta_server_clock_offset(base_url)
+        client = DeltaRESTClient(
+            api_key=api_key,
+            api_secret=api_secret,
+            base_url=base_url,
+            server_clock_offset=server_clock_offset,
+        )
+        # Read-only authentication test: fetch account positions.
         positions = await asyncio.to_thread(client.get_open_positions)
     except Exception as exc:
         if client:
             await asyncio.to_thread(client.close)
-        raise HTTPException(400, f"Could not connect to Delta: {exc}") from exc
+        raise HTTPException(400, f"Could not connect to Delta: {str(exc)[:240]}") from exc
+
     previous = trade_client
     trade_client = client
     credentials = {"environment": body.environment}
     auto_execution["armed"] = False
     last_auto_candle.clear()
     activity_logs.clear()
+
     if previous:
         await asyncio.to_thread(previous.close)
-    add_log(f"Connected to Delta {body.environment}; {len(positions)} open position(s) visible.")
-    return {"connected": True, "environment": body.environment, "open_positions": len(positions)}
+
+    add_log(
+        f"Connected to Delta {body.environment} using read-only verification; "
+        f"{len(positions)} position(s) returned."
+    )
+    return {
+        "connected": True,
+        "environment": body.environment,
+        "open_positions": len(positions),
+        "trading_enabled": False,
+    }
 
 
 @app.post("/api/disconnect")
@@ -428,10 +566,36 @@ async def _preflight_order_margin(symbol: str, quantity: int, reference_price: f
             f"Pre-trade margin check blocked {symbol}: available {available:.4f} {settlement_asset}, estimated requirement {estimated_required:.4f} {settlement_asset} including fees and safety buffer. Order not sent."
         )
 
+def _parse_delta_order_response(response: Any) -> tuple[str, str, dict[str, Any]]:
+    """Validate and extract the documented Delta POST /v2/orders response."""
+    if not isinstance(response, dict) or response.get("success") is not True:
+        raise RuntimeError("Delta returned an unsuccessful or invalid order response.")
+
+    order = response.get("result")
+    if not isinstance(order, dict):
+        raise RuntimeError("Delta order response has no result object; order status is uncertain.")
+
+    order_id = order.get("id")
+    state = str(order.get("state") or "").lower()
+
+    if order_id is None:
+        raise RuntimeError("Delta response has no order ID; inspect Delta order history before retrying.")
+
+    if state not in {"open", "pending", "closed"}:
+        raise RuntimeError(
+            f"Delta returned order {order_id} with unexpected state '{state or 'missing'}'. "
+            "Inspect Delta order history before retrying."
+        )
+
+    return str(order_id), state, order
+
+
 async def _submit_signal_order(symbol: str, side: str, reference_price: float, config: dict[str, Any]) -> dict[str, Any]:
     if trade_client is None:
         raise RuntimeError("Delta account disconnected before order placement.")
     environment = (credentials or {}).get("environment", "india")
+    if environment != "india":
+        raise RuntimeError("Automated orders are restricted to Delta Exchange India Production.")
     stop_loss_pct = float(config["stop_loss_pct"])
     target_pct = float(config["target_pct"])
     leverage = int(config["leverage"])
@@ -495,13 +659,50 @@ async def _submit_signal_order(symbol: str, side: str, reference_price: float, c
     # Deliberately omit bracket_stop_loss_limit_price: Delta's market SL
     # executes at the best available price after the last-traded-price trigger.
     response = await run_trade_call(trade_client._private_request, "POST", "/v2/orders", payload)
-    order_id, extracted_status = Tradehull._extract_order_summary(response)
-    order_status = str(extracted_status or "accepted")
-    result = {"status": order_status, "order_id": order_id, "entry": response, "bracket": response}
-    if order_status.lower() in {"reject", "rejected", "failed", "error"}:
-        reason = str((result.get("entry") or {}).get("error") or result.get("message") or order_status)
-        add_log(f"Auto {side.upper()} rejected for {symbol}: {reason[:180]}", "error")
-        raise RuntimeError(f"Delta rejected the order: {reason}")
+    order_id, order_status, submitted_order = _parse_delta_order_response(response)
+
+    # Verify the saved order from Delta itself rather than trusting the POST echo.
+    try:
+        order_data = await run_trade_call(trade_client.get_order, order_id)
+    except Exception as exc:
+        auto_execution["armed"] = False
+        detail = (
+            f"Order {order_id} may have been accepted, but Delta order details could not be re-fetched: "
+            f"{str(exc)[:180]}. Algo disarmed. Check Delta India Production order history; do not retry blindly."
+        )
+        add_order_event(symbol, side, "Unverified", detail, order_id)
+        add_log(detail, "error")
+        raise RuntimeError(detail) from exc
+
+    expected_brackets = {
+        "bracket_stop_loss_price": stop_loss,
+        "bracket_take_profit_price": target,
+    }
+    bracket_errors = []
+    if order_data.get("bracket_order") is not True:
+        bracket_errors.append(
+            f"bracket_order: expected True, received {order_data.get('bracket_order')!r}"
+        )
+    for field, expected in expected_brackets.items():
+        actual = order_data.get(field)
+        try:
+            if actual is None or Decimal(str(actual)) != Decimal(str(expected)):
+                bracket_errors.append(f"{field}: expected {expected}, received {actual}")
+        except Exception:
+            bracket_errors.append(f"{field}: invalid value {actual!r}")
+
+    if bracket_errors:
+        auto_execution["armed"] = False
+        detail = (
+            f"Order {order_id} may have been accepted, but protective bracket verification failed: "
+            + "; ".join(bracket_errors)
+            + ". Algo disarmed. Check Delta immediately; do not retry blindly."
+        )
+        add_order_event(symbol, side, "Unverified", detail, order_id)
+        add_log(detail, "error")
+        raise RuntimeError(detail)
+
+    result = {"status": order_status, "order_id": order_id, "entry": response, "bracket": order_data}
     add_order_event(symbol, side, "Accepted", f"Bracket order {order_status}; SL {stop_loss:g}, target {target:g}.", order_id)
     add_log(f"Auto {side.upper()} bracket accepted: {quantity} {symbol} · {leverage}x · SL {stop_loss_pct:g}% ({stop_loss:g}) · target {target_pct:g}% ({target:g}) · ID {order_id or 'pending'} · {order_status}.", "success")
     return {"status": order_status, "order_id": order_id, "stop_loss": stop_loss, "target": target}
@@ -512,36 +713,97 @@ async def submit_signal_order(symbol: str, side: str, reference_price: float, co
     async with order_submission_lock:
         return await _submit_signal_order(symbol, side, reference_price, config)
 
+async def _get_product_for_symbol(symbol: str) -> dict[str, Any]:
+    env = (credentials or {}).get("environment", "india")
+    async with httpx.AsyncClient(transport=delta_http_transport(), timeout=10) as client:
+        response = await client.get(f"{BASE_URLS[env]}/v2/products/{symbol}")
+        response.raise_for_status()
+        product = response.json().get("result", {})
+    if not isinstance(product, dict) or not product.get("id"):
+        raise RuntimeError(f"Could not resolve Delta product id for {symbol}.")
+    return product
+
+
+async def _close_symbol_position(symbol: str, product_id: int) -> None:
+    """Close only this product's current position with a reduce-only market order."""
+    if trade_client is None or not auto_execution["armed"]:
+        raise RuntimeError("Auto execution stopped before position close.")
+    position = await run_trade_call(trade_client.get_position, product_id)
+    size = int(float(position.get("size") or 0))
+    if size == 0:
+        return
+    close_side = "sell" if size > 0 else "buy"
+    payload = {
+        "product_id": product_id,
+        "product_symbol": symbol,
+        "size": abs(size),
+        "side": close_side,
+        "order_type": "market_order",
+        "time_in_force": "ioc",
+        "mmp": "disabled",
+        "post_only": False,
+        "reduce_only": True,
+        "client_order_id": f"rv{int(time.time() * 1000)}"[:32],
+        "cancel_orders_accepted": False,
+    }
+    response = await run_trade_call(trade_client._private_request, "POST", "/v2/orders", payload)
+    close_id, close_state, _ = _parse_delta_order_response(response)
+    add_order_event(symbol, close_side, "Closing", f"Reduce-only close submitted for {abs(size)} contract(s).", close_id)
+    # Never open the reverse side until Delta's real-time position endpoint confirms flat.
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        await asyncio.sleep(0.5)
+        if trade_client is None:
+            raise RuntimeError("Delta disconnected while confirming position close.")
+        latest_position = await run_trade_call(trade_client.get_position, product_id)
+        remaining = int(float(latest_position.get("size") or 0))
+        if remaining == 0:
+            add_order_event(symbol, close_side, "Closed", "Delta confirms the position is flat.", close_id)
+            add_log(f"{symbol} position closed before reversal; Delta confirms zero size.", "success")
+            return
+    auto_execution["armed"] = False
+    raise RuntimeError(f"Close order {close_id} ({close_state}) was sent, but Delta did not confirm a flat position within 15 seconds. Algo disarmed; inspect Delta before acting.")
+
+
 async def process_auto_signals(rows: list[dict[str, Any]]) -> None:
     if not auto_execution["armed"] or trade_client is None:
         return
     for row in rows:
         side = {"Buy": "buy", "Sell": "sell"}.get(row.get("signal"))
-        symbol = row.get("symbol")
+        symbol = str(row.get("symbol") or "").upper()
         candle_time = int(row.get("candle_time") or 0)
-        if not side or not symbol or not candle_time or last_auto_candle.get(symbol) == candle_time or symbol in auto_inflight_symbols:
+        if (not side or not symbol or not candle_time or last_auto_candle.get(symbol) == candle_time
+                or symbol in auto_inflight_symbols or time.monotonic() < auto_retry_after.get(symbol, 0)):
             continue
-        last_auto_candle[symbol] = candle_time
         auto_inflight_symbols.add(symbol)
         try:
             if not auto_execution["armed"] or trade_client is None:
                 continue
-            positions = await run_trade_call(trade_client.get_open_positions)
-            existing = next((position for position in positions
-                if str(position.get("product_symbol") or position.get("symbol") or "").upper() == symbol
-                and float(position.get("size") or 0) != 0), None)
-            if existing:
-                reason = "An open position already exists for this market."
-                add_order_event(symbol, side, "Skipped", reason)
-                add_log(f"Auto {side.upper()} skipped for {symbol}: {reason}")
-                continue
+            product = await _get_product_for_symbol(symbol)
+            product_id = int(product["id"])
+            # Use the real-time endpoint: the margined positions endpoint may lag fills.
+            position = await run_trade_call(trade_client.get_position, product_id)
+            size = int(float(position.get("size") or 0))
+            if size:
+                current_side = "buy" if size > 0 else "sell"
+                if current_side == side:
+                    last_auto_candle[symbol] = candle_time
+                    add_order_event(symbol, side, "Skipped", "Same-side position is already open.")
+                    continue
+                add_log(f"Opposite {side.upper()} signal on {symbol}; closing existing {current_side.upper()} position first.", "warning")
+                await _close_symbol_position(symbol, product_id)
             if not auto_execution["armed"] or trade_client is None:
                 continue
+            # Consume this candle only after successful close/entry, or a deliberate same-side skip.
             await submit_signal_order(symbol, side, float(row["close"]), dict(auto_execution))
+            last_auto_candle[symbol] = candle_time
         except MarginPreflightError as exc:
+            last_auto_candle[symbol] = candle_time
             add_order_event(symbol, side, "Blocked", str(exc)[:240])
             add_log(f"Auto {side.upper()} blocked before submission for {symbol}: {str(exc)[:180]}", "warning")
         except Exception as exc:
+            # Retry transient position/API failures on the same candle, but throttle requests.
+            auto_retry_after[symbol] = time.monotonic() + 5.0
             add_order_event(symbol, side, "Rejected", str(exc)[:240])
             add_log(f"Auto {side.upper()} failed for {symbol}: {str(exc)[:180]}", "error")
         finally:
@@ -550,48 +812,19 @@ async def process_auto_signals(rows: list[dict[str, Any]]) -> None:
 
 @app.post("/api/positions/close-all")
 async def close_all_positions(body: ConfirmAction):
-    if not body.confirmed:
-        raise HTTPException(400, "Confirm the close-all action first.")
-    if trade_client is None:
-        raise HTTPException(401, "Connect to Delta first.")
-    auto_execution["armed"] = False
-    add_log("Auto execution disarmed by close-all safety action.")
-    try:
-        positions = await run_trade_call(trade_client.get_open_positions)
-        if not positions:
-            add_log("Close-all requested; no open positions were found.")
-            return {"success": True, "closed": 0, "skipped": []}
-        user_id = positions[0].get("user_id")
-        if user_id is None:
-            raise ValueError("Delta did not return a user ID for the open positions.")
-        # Close positions only and preserve all open orders, including brackets.
-        result = await run_trade_call(
-            trade_client._private_request,
-            "POST",
-            "/v2/positions/close_all",
-            payload={"close_all_portfolio": True, "close_all_isolated": True, "user_id": int(user_id)},
-        )
-    except Exception as exc:
-        add_log(f"Close-all positions failed: {str(exc)[:180]}", "error")
-        raise HTTPException(502, f"Could not close positions: {str(exc)[:240]}") from exc
-    skipped = (result.get("result") or {}).get("skipped_products", []) if isinstance(result, dict) else []
-    skipped_by_symbol = {str(item.get("product_symbol") or item.get("symbol") or ""): item.get("reason", "Delta skipped this market.") for item in skipped if isinstance(item, dict)}
-    for position in positions:
-        symbol = str(position.get("product_symbol") or position.get("symbol") or "Unknown")
-        if symbol in skipped_by_symbol:
-            add_order_event(symbol, "close", "Skipped", str(skipped_by_symbol[symbol]))
-        else:
-            add_order_event(symbol, "close", "Close requested", "Delta close-all request accepted.")
-    add_log(f"Close-all request accepted for {len(positions)} position(s); {len(skipped)} skipped by Delta.", "success")
-    return {"success": True, "closed": len(positions) - len(skipped), "skipped": skipped}
+    raise HTTPException(503, "Scanner position closing is disabled until the Delta close-order integration is verified. Close positions in the Delta Exchange app.")
 
 
 @app.get("/api/positions")
 async def get_positions():
     if trade_client is None:
-        return {"connected": False, "positions": [], "error": "Connect to Delta to view account positions."}
+        return {
+            "connected": False,
+            "positions": [],
+            "error": "Connect to Delta to view account positions.",
+        }
     try:
-        positions = await run_trade_call(trade_client.get_open_positions)
+        positions = await asyncio.to_thread(trade_client.get_open_positions)
         return {"connected": True, "positions": positions}
     except Exception as exc:
         add_log(f"Could not refresh open positions: {str(exc)[:180]}", "error")
@@ -600,34 +833,7 @@ async def get_positions():
 
 @app.post("/api/positions/close")
 async def close_one_position(body: PositionAction):
-    if not body.confirmed:
-        raise HTTPException(400, "Confirm the position close first.")
-    if trade_client is None:
-        raise HTTPException(401, "Connect to Delta first.")
-    symbol = body.symbol.strip().upper()
-    auto_execution["armed"] = False
-    add_log(f"Auto execution disarmed before manually closing {symbol}.", "warning")
-    try:
-        positions = await run_trade_call(trade_client.get_open_positions)
-        position = next((item for item in positions
-            if str(item.get("product_symbol") or item.get("symbol") or "").upper() == symbol
-            and int(float(item.get("size") or 0)) != 0), None)
-        if position is None:
-            raise ValueError(f"No open {symbol} position was found on Delta.")
-        product_id = position.get("product_id") or (position.get("product") or {}).get("id")
-        if product_id is None:
-            raise ValueError(f"Delta returned no product ID for {symbol}.")
-        size = int(float(position["size"]))
-        side = str(position.get("side") or ("buy" if size > 0 else "sell")).lower()
-        result = await run_trade_call(trade_client.close_position_market, symbol, int(product_id), abs(size), side)
-        order_id = result.get("id") or result.get("order_id") if isinstance(result, dict) else None
-        add_order_event(symbol, "close", "Close requested", f"Reduce-only market close sent for {abs(size)} contract(s).", order_id)
-        add_log(f"Manual close request accepted for {symbol} ({abs(size)} contract(s)); order {order_id or 'accepted'}.", "success")
-        return {"success": True, "symbol": symbol, "order_id": order_id, "result": result}
-    except Exception as exc:
-        add_order_event(symbol, "close", "Rejected", str(exc)[:240])
-        add_log(f"Manual close failed for {symbol}: {str(exc)[:180]}", "error")
-        raise HTTPException(502, f"Could not close {symbol}: {str(exc)[:240]}") from exc
+    raise HTTPException(503, "Scanner position closing is disabled until the Delta close-order integration is verified. Close positions in the Delta Exchange app.")
 
 
 @app.post("/api/start")
@@ -635,19 +841,18 @@ async def start(body: ScanRequest):
     global scan_task, scan_config, latest
     if body.timeframe not in RESOLUTIONS:
         raise HTTPException(400, "Unsupported timeframe")
-    if body.macd_fast >= body.macd_slow:
-        raise HTTPException(400, "MACD fast must be lower than MACD slow")
     symbols = list(dict.fromkeys(s.strip().upper() for s in body.symbols if s.strip()))
     if not symbols:
         raise HTTPException(400, "Add at least one symbol")
     auto_execution["armed"] = False
     last_auto_candle.clear()
-    scan_config = {"settings": {**body.model_dump(), "symbols": symbols}, "environment": (credentials or {}).get("environment", "india")}
+    auto_retry_after.clear()
+    scan_config = {"settings": {**body.dict(), "symbols": symbols}, "environment": (credentials or {}).get("environment", "india")}
     if scan_task and not scan_task.done():
         scan_task.cancel()
     latest = {"running": True, "rows": [], "timestamp": None, "error": None}
     scan_task = asyncio.create_task(scan_loop())
-    add_log(f"Scanner started for {len(symbols)} markets ({body.timeframe}).")
+    add_log(f"Scanner started for {len(symbols)} markets · timeframe {body.timeframe} · EMA {body.ema_period} · Supertrend {body.supertrend_atr_period}/{body.supertrend_multiplier:g}.")
     return {"running": True}
 
 

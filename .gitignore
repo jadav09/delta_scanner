@@ -25,3 +25,10 @@ logs/
 .DS_Store
 Thumbs.db
 .vscode/
+
+# Local backup files
+*.backup
+*.backup-*
+*.backup_*
+*.before_*
+*.pre_patch_*
