@@ -1,6 +1,6 @@
 # Delta Signal Desk
 
-A localhost market scanner built with FastAPI and React. It reads public Delta Exchange OHLC candles and calculates session VWAP, RSI, and MACD locally. Optional live futures execution can be armed after a verified account connection, while the scanner is running, and after explicit risk acknowledgement and confirmation.
+A localhost market scanner built with FastAPI and React. It reads public Delta Exchange OHLC candles and calculates session VWAP, EMA 200, a user-selected EMA, and Supertrend locally. Optional live futures execution can be armed after a verified account connection, while the scanner is running, and after explicit risk acknowledgement and confirmation.
 
 ## Run locally
 
@@ -21,7 +21,7 @@ A localhost market scanner built with FastAPI and React. It reads public Delta E
    npm run dev
    ```
 
-3. Open the local address printed by Vite (normally `http://127.0.0.1:5173`). Choose a market environment, adjust indicators, and start the scan. The scanner uses the selected environment for public candle requests. The default watchlist is a starting point; add or remove symbols to suit the selected Delta market.
+3. Open the local address printed by Vite (normally `http://127.0.0.1:5173`). Choose a market environment, adjust the selected EMA and Supertrend settings, and start the scan. The scanner uses the selected environment for public candle requests. The default watchlist is a starting point; add or remove symbols to suit the selected Delta market.
 
 ## Credentials and connection state
 
@@ -29,13 +29,25 @@ Credentials are optional for scanning and are held only by the in-memory Tradehu
 
 ## Signals
 
-Every completed candle is checked against session VWAP; a fresh VWAP crossover is not required. Buy requires the candle close above VWAP, RSI from 50 through 75 inclusive, and MACD above its signal line (bullish). Sell requires the close below VWAP, RSI from 25 through 40 inclusive, and MACD below its signal line (bearish). All other readings are Neutral. A signal can persist across consecutive completed candles while its conditions remain true. Each pass fetches the configured candle history for all watchlist symbols concurrently and begins another pass immediately after completion. Data availability, network conditions, and Delta rate limits affect refresh latency. Signal labels are informational and do not guarantee performance. Crypto derivatives carry substantial risk.
+Signals are evaluated using the latest **completed candle**; the currently forming candle is excluded.
 
-When connected, the Open Positions panel refreshes account positions and supports confirmed reduce-only market closes for one market or all open positions. The scanner shows recent order acceptance, rejection, skip, and close outcomes with the returned reason where available. These account controls require the updated local API and trading-enabled Delta credentials.
+- **BUY:** candle close is above session VWAP, EMA 200, and the user-selected EMA, and Supertrend direction is **Bullish**.
+- **SELL:** candle close is below session VWAP, EMA 200, and the user-selected EMA, and Supertrend direction is **Bearish**.
+- **NEUTRAL:** any required condition is not met.
+
+The selected EMA period and Supertrend ATR period/multiplier are configurable in the scanner. Session VWAP is calculated from volume-weighted typical prices for the UTC day. EMA values are calculated from candle closes, and Supertrend uses Wilder ATR. A signal may persist on consecutive completed candles while all its conditions remain true. Signal labels are informational and do not guarantee performance. Crypto derivatives carry substantial risk.
+
+## Positions and automatic reversal
+
+When connected, the Open Positions panel refreshes account positions and supports confirmed reduce-only market closes for one market or all open positions. The scanner shows recent order acceptance, rejection, skip, and close outcomes with the returned reason where available.
+
+When Auto Execution is armed and an opposite signal appears for a symbol with an open position, the backend submits a reduce-only market order to close that position first. It then polls Delta's real-time position endpoint and submits the reverse-side entry only after Delta confirms the position size is zero. If the position is not confirmed flat within 15 seconds, automatic execution is disarmed and the reverse entry is not sent. A same-side signal while a position is open is skipped; duplicate entries are blocked while a previous entry or uncertain order is being verified.
 
 ## Execution safety
 
-Automatic futures execution is off by default. It requires a verified trading connection, a running scanner, risk acknowledgement, and a separate arm confirmation. While armed, each new completed-candle Buy/Sell signal can place one market bracket order per symbol and candle, using the configured contract quantity, leverage, and percentage stop/target. An existing position for that symbol blocks another entry. Stopping the scanner or using close-all disarms execution. Delta may reject leverage above a product's current limit. Market reference prices can differ from the eventual fill. The close-all action calls Delta's positions-only close endpoint and leaves open orders in place. Successful orders are logged and trigger an audible browser chime. Live trading can lose money rapidly; use testnet and minimum size while learning.
+Automatic futures execution is off by default. It requires a verified trading connection, a running scanner, risk acknowledgement, and a separate arm confirmation. While armed, each new completed-candle Buy/Sell signal can place a market bracket order per symbol and candle, using the configured INR margin budget, contract quantity calculated from product specifications, leverage, and percentage stop/target. Before entry, the backend checks the available settlement wallet balance against an estimated margin, fees, and safety buffer. Orders include a stop-loss trigger and take-profit bracket; the backend verifies the returned order details before treating the bracket as verified.
+
+Automated order submission in the current backend is restricted to Delta Exchange India Production. Market reference prices can differ from the eventual fill, and stop-market execution can slip in fast markets. Stopping the scanner or using close-all disarms execution. The close-all action calls Delta's positions-only close endpoint and leaves open orders in place. Successful orders are logged and trigger an audible browser chime. Live trading can lose money rapidly; verify behavior on testnet or with a safe non-live test setup where supported, and use minimum size while learning.
 
 ## References
 
