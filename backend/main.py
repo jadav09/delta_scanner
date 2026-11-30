@@ -34,14 +34,31 @@ order_submission_lock = asyncio.Lock()
 
 class MarginPreflightError(RuntimeError):
     pass
+
+
+class UnverifiedOrderError(RuntimeError):
+    def __init__(self, symbol: str, order_id: str | None, detail: str):
+        super().__init__(detail)
+        self.symbol = symbol
+        self.order_id = order_id
+        self.detail = detail
+
+
 activity_logs: list[dict[str, str]] = []
 order_events: list[dict[str, Any]] = []
 scan_task: asyncio.Task | None = None
 scan_config: dict[str, Any] = {}
-auto_execution: dict[str, Any] = {"armed": False, "quantity": 1, "leverage": 10, "stop_loss_pct": 1.0, "target_pct": 2.0}
+auto_execution: dict[str, Any] = {"armed": False, "quantity": 1, "margin_budget_inr": 25.0, "leverage": 10, "stop_loss_pct": 1.0, "target_pct": 2.0}
 last_auto_candle: dict[str, int] = {}
 auto_inflight_symbols: set[str] = set()
 auto_retry_after: dict[str, float] = {}
+auto_retry_candle: dict[str, int] = {}
+# A submitted order with unverified protection blocks only that symbol until
+# Delta confirms the position is flat and the entry order is no longer pending.
+auto_blocked_symbols: dict[str, dict[str, Any]] = {}
+# Track each accepted entry until Delta's live position endpoint confirms it is
+# visible; this guards against a temporarily stale flat-position response.
+auto_entry_orders: dict[str, str] = {}
 auto_tasks: set[asyncio.Task] = set()
 latest: dict[str, Any] = {"running": False, "rows": [], "timestamp": None, "error": None}
 
@@ -65,7 +82,10 @@ class ScanRequest(Settings):
 
 
 class AutoExecutionRequest(BaseModel):
-    quantity: int = Field(ge=1, le=1_000_000)
+    # quantity is retained for backward compatibility; order size is now
+    # calculated per symbol from margin_budget_inr and live contract specs.
+    quantity: int = Field(default=1, ge=1, le=1_000_000)
+    margin_budget_inr: float = Field(default=25.0, gt=0, le=1_000_000_000)
     stop_loss_pct: float = Field(gt=0, le=99.99)
     target_pct: float = Field(gt=0, le=99.99)
     leverage: int = Field(ge=1, le=100)
@@ -445,7 +465,8 @@ async def arm_auto_execution(body: AutoExecutionRequest):
         raise HTTPException(409, "Start the market scanner before arming auto execution.")
     auto_execution.update({
         "armed": True,
-        "quantity": body.quantity,
+        "quantity": 1,
+        "margin_budget_inr": body.margin_budget_inr,
         "leverage": body.leverage,
         "stop_loss_pct": body.stop_loss_pct,
         "target_pct": body.target_pct,
@@ -454,7 +475,7 @@ async def arm_auto_execution(body: AutoExecutionRequest):
     for row in latest.get("rows", []):
         if row.get("symbol") and row.get("candle_time"):
             last_auto_candle[row["symbol"]] = int(row["candle_time"])
-    add_log(f"Auto execution armed for new candle signals only · {body.quantity} contract(s) · {body.leverage}x · SL {body.stop_loss_pct:g}% · target {body.target_pct:g}%.", "warning")
+    add_log(f"Auto execution armed for new candle signals only · ₹{body.margin_budget_inr:g} margin budget per trade · dynamic lots by contract and price · {body.leverage}x · SL {body.stop_loss_pct:g}% · target {body.target_pct:g}%.", "warning")
     return {"armed": True, "execution": dict(auto_execution)}
 
 
@@ -499,6 +520,8 @@ async def connect(body: Credentials):
     credentials = {"environment": body.environment}
     auto_execution["armed"] = False
     last_auto_candle.clear()
+    auto_retry_after.clear()
+    auto_retry_candle.clear()
     activity_logs.clear()
 
     if previous:
@@ -527,6 +550,74 @@ async def disconnect():
         await asyncio.to_thread(client.close)
     add_log("Delta session disconnected.")
     return {"connected": False}
+
+
+DELTA_INDIA_USD_INR_RATE = Decimal("85")
+
+def _estimated_margin_for_quantity(quantity: int, reference_price: float, leverage: int, product: dict[str, Any]) -> Decimal:
+    """Estimate one-way position margin plus round-trip fees and safety buffers.
+
+    Uses the same contract-value and margin inputs as the account preflight.
+    Returned amount is in the product settlement asset.
+    """
+    contract_value = Decimal(str(product.get("contract_value") or "0"))
+    price = Decimal(str(reference_price))
+    if contract_value <= 0 or price <= 0 or leverage <= 0:
+        raise MarginPreflightError("Cannot calculate lot margin: contract value, price, or leverage is invalid.")
+    settlement_asset = (product.get("settling_asset") or product.get("quoting_asset") or {}).get("symbol")
+    if not settlement_asset:
+        raise MarginPreflightError("Cannot calculate lot margin: Delta product has no settlement asset.")
+    contract_unit = str(product.get("contract_unit_currency") or "").upper()
+    if contract_unit and contract_unit == str(settlement_asset).upper():
+        notional = Decimal(quantity) * contract_value
+    else:
+        notional = Decimal(quantity) * contract_value * price
+    notional *= Decimal("1.02")
+    leverage_margin_rate = Decimal("1") / Decimal(leverage)
+    base_margin_rate = Decimal(str(product.get("initial_margin") or "0")) / Decimal("100")
+    scaling_factor = Decimal(str(product.get("initial_margin_scaling_factor") or "0"))
+    margin_rate = max(leverage_margin_rate, base_margin_rate) + scaling_factor * notional
+    taker_fee_rate = Decimal(str(product.get("taker_commission_rate") or "0"))
+    estimated_fees = notional * taker_fee_rate * 2
+    return (notional * margin_rate + estimated_fees) * Decimal("1.10")
+
+
+def _settlement_to_inr_rate(product: dict[str, Any]) -> Decimal:
+    settlement_asset = str(((product.get("settling_asset") or product.get("quoting_asset") or {}).get("symbol")) or "").upper()
+    if settlement_asset == "INR":
+        return Decimal("1")
+    if settlement_asset in {"USD", "USDT"}:
+        # Delta Exchange India publishes a fixed platform USD-INR conversion.
+        return DELTA_INDIA_USD_INR_RATE
+    raise MarginPreflightError(
+        f"Automatic INR sizing does not support {settlement_asset or 'unknown'} settlement currency for this contract; order not sent."
+    )
+
+
+def _quantity_from_inr_budget(margin_budget_inr: float, reference_price: float, leverage: int, product: dict[str, Any]) -> tuple[int, Decimal]:
+    """Choose whole contracts under the INR margin budget, with a 1-lot minimum."""
+    budget = Decimal(str(margin_budget_inr))
+    if budget <= 0:
+        raise MarginPreflightError("Enter a positive INR margin budget.")
+    inr_rate = _settlement_to_inr_rate(product)
+    max_size = int(product.get("position_size_limit") or 1_000_000)
+    max_size = max(1, min(max_size, 1_000_000))
+
+    def cost_inr(qty: int) -> Decimal:
+        return _estimated_margin_for_quantity(qty, reference_price, leverage, product) * inr_rate
+
+    one_lot_cost = cost_inr(1)
+    if one_lot_cost > budget:
+        # User explicitly requested a one-contract minimum. The separate wallet
+        # preflight still prevents submission when the account cannot cover it.
+        return 1, one_lot_cost
+
+    # Lot count is based on the estimated margin of one contract, matching the
+    # requested rule: floor(INR budget / margin per lot). Product-level margin
+    # scaling can make the final multi-lot estimate slightly non-linear; the
+    # account wallet preflight below checks the complete requested quantity.
+    quantity = max(1, min(max_size, int(budget // one_lot_cost)))
+    return quantity, cost_inr(quantity)
 
 
 async def _preflight_order_margin(symbol: str, quantity: int, reference_price: float, leverage: int, product: dict[str, Any]) -> None:
@@ -599,7 +690,8 @@ async def _submit_signal_order(symbol: str, side: str, reference_price: float, c
     stop_loss_pct = float(config["stop_loss_pct"])
     target_pct = float(config["target_pct"])
     leverage = int(config["leverage"])
-    quantity = int(config["quantity"])
+    margin_budget_inr = float(config.get("margin_budget_inr", 25.0))
+    quantity = 1  # resolved from live contract specifications below
     if side == "buy":
         stop_loss = reference_price * (1 - stop_loss_pct / 100)
         target = reference_price * (1 + target_pct / 100)
@@ -618,6 +710,10 @@ async def _submit_signal_order(symbol: str, side: str, reference_price: float, c
     product_id = product.get("id") or product.get("product_id")
     if product_id is None:
         raise ValueError(f"Delta returned no product ID for {symbol}.")
+    quantity, estimated_margin_inr = _quantity_from_inr_budget(
+        margin_budget_inr, reference_price, leverage, product
+    )
+    one_lot_margin_inr = _estimated_margin_for_quantity(1, reference_price, leverage, product) * _settlement_to_inr_rate(product)
     tick_size = product.get("tick_size")
     if tick_size:
         tick = Decimal(str(tick_size))
@@ -665,24 +761,25 @@ async def _submit_signal_order(symbol: str, side: str, reference_price: float, c
     try:
         order_data = await run_trade_call(trade_client.get_order, order_id)
     except Exception as exc:
-        auto_execution["armed"] = False
         detail = (
             f"Order {order_id} may have been accepted, but Delta order details could not be re-fetched: "
-            f"{str(exc)[:180]}. Algo disarmed. Check Delta India Production order history; do not retry blindly."
+            f"{str(exc)[:180]}. This symbol is blocked from new entries until Delta confirms it is flat."
         )
         add_order_event(symbol, side, "Unverified", detail, order_id)
         add_log(detail, "error")
-        raise RuntimeError(detail) from exc
+        raise UnverifiedOrderError(symbol, order_id, detail) from exc
 
     expected_brackets = {
         "bracket_stop_loss_price": stop_loss,
         "bracket_take_profit_price": target,
     }
     bracket_errors = []
-    if order_data.get("bracket_order") is not True:
-        bracket_errors.append(
-            f"bracket_order: expected True, received {order_data.get('bracket_order')!r}"
-        )
+    bracket_flag = order_data.get("bracket_order")
+    # Delta may omit this flag in order-detail responses. An explicit False is
+    # a failure; a missing flag is acceptable only if both exact trigger prices
+    # below are returned and match the submitted values.
+    if bracket_flag is False:
+        bracket_errors.append("bracket_order: Delta explicitly returned False")
     for field, expected in expected_brackets.items():
         actual = order_data.get(field)
         try:
@@ -692,20 +789,25 @@ async def _submit_signal_order(symbol: str, side: str, reference_price: float, c
             bracket_errors.append(f"{field}: invalid value {actual!r}")
 
     if bracket_errors:
-        auto_execution["armed"] = False
         detail = (
             f"Order {order_id} may have been accepted, but protective bracket verification failed: "
             + "; ".join(bracket_errors)
-            + ". Algo disarmed. Check Delta immediately; do not retry blindly."
+            + ". Auto Execution remains armed, but this symbol is blocked from new entries until Delta confirms it is flat."
         )
         add_order_event(symbol, side, "Unverified", detail, order_id)
         add_log(detail, "error")
-        raise RuntimeError(detail)
+        raise UnverifiedOrderError(symbol, order_id, detail)
+
+    if bracket_flag is None:
+        add_log(
+            f"Delta omitted bracket_order flag for {order_id}; exact SL/TP trigger prices were verified from order details.",
+            "warning",
+        )
 
     result = {"status": order_status, "order_id": order_id, "entry": response, "bracket": order_data}
-    add_order_event(symbol, side, "Accepted", f"Bracket order {order_status}; SL {stop_loss:g}, target {target:g}.", order_id)
-    add_log(f"Auto {side.upper()} bracket accepted: {quantity} {symbol} · {leverage}x · SL {stop_loss_pct:g}% ({stop_loss:g}) · target {target_pct:g}% ({target:g}) · ID {order_id or 'pending'} · {order_status}.", "success")
-    return {"status": order_status, "order_id": order_id, "stop_loss": stop_loss, "target": target}
+    add_order_event(symbol, side, "Accepted", f"{quantity} contract(s) · estimated margin ₹{estimated_margin_inr:.2f} (₹{one_lot_margin_inr:.2f}/lot); bracket order {order_status}; SL {stop_loss:g}, target {target:g}.", order_id)
+    add_log(f"Auto {side.upper()} bracket accepted: {quantity} {symbol} · margin budget ₹{margin_budget_inr:g} · estimated margin ₹{estimated_margin_inr:.2f} (₹{one_lot_margin_inr:.2f}/lot) · {leverage}x · SL {stop_loss_pct:g}% ({stop_loss:g}) · target {target_pct:g}% ({target:g}) · ID {order_id or 'pending'} · {order_status}.", "success")
+    return {"status": order_status, "order_id": order_id, "quantity": quantity, "estimated_margin_inr": float(estimated_margin_inr), "stop_loss": stop_loss, "target": target}
 
 
 async def submit_signal_order(symbol: str, side: str, reference_price: float, config: dict[str, Any]) -> dict[str, Any]:
@@ -772,9 +874,17 @@ async def process_auto_signals(rows: list[dict[str, Any]]) -> None:
         side = {"Buy": "buy", "Sell": "sell"}.get(row.get("signal"))
         symbol = str(row.get("symbol") or "").upper()
         candle_time = int(row.get("candle_time") or 0)
-        if (not side or not symbol or not candle_time or last_auto_candle.get(symbol) == candle_time
-                or symbol in auto_inflight_symbols or time.monotonic() < auto_retry_after.get(symbol, 0)):
+        if not side or not symbol or not candle_time:
             continue
+        if last_auto_candle.get(symbol) == candle_time or symbol in auto_inflight_symbols:
+            continue
+        # A failed request on an older candle must never delay a fresh candle signal.
+        if auto_retry_candle.get(symbol) == candle_time and time.monotonic() < auto_retry_after.get(symbol, 0):
+            continue
+        if auto_retry_candle.get(symbol) != candle_time:
+            auto_retry_candle.pop(symbol, None)
+            auto_retry_after.pop(symbol, None)
+
         auto_inflight_symbols.add(symbol)
         try:
             if not auto_execution["armed"] or trade_client is None:
@@ -784,26 +894,137 @@ async def process_auto_signals(rows: list[dict[str, Any]]) -> None:
             # Use the real-time endpoint: the margined positions endpoint may lag fills.
             position = await run_trade_call(trade_client.get_position, product_id)
             size = int(float(position.get("size") or 0))
+
+            # If a prior accepted entry is being tracked, do not trust a single
+            # temporarily-flat position snapshot. Recheck it before allowing a
+            # new entry; this prevents duplicate positions after delayed fills.
+            tracked_order_id = auto_entry_orders.get(symbol)
+            if tracked_order_id:
+                if size == 0:
+                    for _ in range(3):
+                        await asyncio.sleep(0.35)
+                        if trade_client is None:
+                            raise RuntimeError("Delta disconnected while confirming the tracked entry position.")
+                        position = await run_trade_call(trade_client.get_position, product_id)
+                        size = int(float(position.get("size") or 0))
+                        if size != 0:
+                            break
+                if size != 0:
+                    auto_entry_orders.pop(symbol, None)
+                else:
+                    try:
+                        tracked_order = await run_trade_call(trade_client.get_order, tracked_order_id)
+                        tracked_state = str(tracked_order.get("state") or "").lower()
+                    except Exception:
+                        tracked_state = "unknown"
+                    if tracked_state in {"closed", "cancelled", "canceled", "rejected", "expired"}:
+                        auto_entry_orders.pop(symbol, None)
+                        add_log(f"{symbol}: Delta confirms the prior entry is no longer pending and position is flat; next candle signal may be processed.", "info")
+                    else:
+                        last_auto_candle[symbol] = candle_time
+                        add_order_event(symbol, side, "Skipped", f"Waiting for Delta to confirm prior entry {tracked_order_id}; duplicate position blocked.", tracked_order_id)
+                        continue
+
+            # An accepted but unverified order must never be blindly retried.
+            # Keep the global algo armed, but block this symbol until the live
+            # position is flat and the original entry order is no longer pending.
+            blocked = auto_blocked_symbols.get(symbol)
+            if blocked is not None:
+                if size == 0:
+                    for _ in range(3):
+                        await asyncio.sleep(0.35)
+                        if trade_client is None:
+                            raise RuntimeError("Delta disconnected while confirming blocked-symbol position.")
+                        position = await run_trade_call(trade_client.get_position, product_id)
+                        size = int(float(position.get("size") or 0))
+                        if size != 0:
+                            break
+                if size != 0:
+                    last_auto_candle[symbol] = candle_time
+                    add_order_event(
+                        symbol, side, "Skipped",
+                        f"Unverified {blocked.get('order_id') or 'prior'} order: existing position is still open; duplicate entry/reversal blocked. {blocked.get('reason', '')}"[:240],
+                        blocked.get("order_id"),
+                    )
+                    continue
+                blocked_order_id = blocked.get("order_id")
+                if blocked_order_id:
+                    try:
+                        blocked_order = await run_trade_call(trade_client.get_order, blocked_order_id)
+                        blocked_state = str(blocked_order.get("state") or "").lower()
+                    except Exception:
+                        blocked_state = "unknown"
+                    if blocked_state not in {"closed", "cancelled", "canceled", "rejected", "expired"}:
+                        last_auto_candle[symbol] = candle_time
+                        add_order_event(
+                            symbol, side, "Skipped",
+                            f"Waiting for Delta to confirm prior order {blocked_order_id} is no longer pending; duplicate entry blocked.",
+                            blocked_order_id,
+                        )
+                        continue
+                auto_blocked_symbols.pop(symbol, None)
+                add_log(f"{symbol} is confirmed flat and its prior uncertain order is no longer pending; symbol entry lock released.", "warning")
+
             if size:
                 current_side = "buy" if size > 0 else "sell"
                 if current_side == side:
-                    last_auto_candle[symbol] = candle_time
-                    add_order_event(symbol, side, "Skipped", "Same-side position is already open.")
-                    continue
-                add_log(f"Opposite {side.upper()} signal on {symbol}; closing existing {current_side.upper()} position first.", "warning")
-                await _close_symbol_position(symbol, product_id)
+                    # Re-check briefly before consuming this candle. This avoids treating a
+                    # just-filled SL as an open position if the position snapshot is updating.
+                    for _ in range(3):
+                        await asyncio.sleep(0.35)
+                        if trade_client is None:
+                            raise RuntimeError("Delta disconnected while checking the current position.")
+                        position = await run_trade_call(trade_client.get_position, product_id)
+                        size = int(float(position.get("size") or 0))
+                        if size == 0:
+                            break
+                        current_side = "buy" if size > 0 else "sell"
+                        if current_side != side:
+                            break
+                    if size and ("buy" if size > 0 else "sell") == side:
+                        last_auto_candle[symbol] = candle_time
+                        auto_retry_after.pop(symbol, None)
+                        auto_retry_candle.pop(symbol, None)
+                        add_order_event(symbol, side, "Skipped", "Same-side position is still open after live position re-check.")
+                        continue
+                if size:
+                    current_side = "buy" if size > 0 else "sell"
+                    if current_side != side:
+                        add_log(f"Opposite {side.upper()} signal on {symbol}; closing existing {current_side.upper()} position first.", "warning")
+                        await _close_symbol_position(symbol, product_id)
+
             if not auto_execution["armed"] or trade_client is None:
                 continue
-            # Consume this candle only after successful close/entry, or a deliberate same-side skip.
-            await submit_signal_order(symbol, side, float(row["close"]), dict(auto_execution))
+            # The candle is consumed only after a successful entry, verified reversal,
+            # or a deliberate same-side skip. A transient failure remains retryable.
+            submitted = await submit_signal_order(symbol, side, float(row["close"]), dict(auto_execution))
+            if submitted.get("order_id") is not None:
+                auto_entry_orders[symbol] = str(submitted["order_id"])
             last_auto_candle[symbol] = candle_time
+            auto_retry_after.pop(symbol, None)
+            auto_retry_candle.pop(symbol, None)
+        except UnverifiedOrderError as exc:
+            # The POST may already have created a position. Consume this candle
+            # and lock only this symbol; never retry the same order blindly.
+            last_auto_candle[symbol] = candle_time
+            auto_retry_after.pop(symbol, None)
+            auto_retry_candle.pop(symbol, None)
+            auto_blocked_symbols[symbol] = {
+                "order_id": exc.order_id,
+                "reason": exc.detail,
+            }
+            # The Unverified activity event was already recorded by submit.
+            add_log(f"{symbol} blocked from new entries pending live position/order verification. Global Auto Execution remains armed.", "warning")
         except MarginPreflightError as exc:
             last_auto_candle[symbol] = candle_time
+            auto_retry_after.pop(symbol, None)
+            auto_retry_candle.pop(symbol, None)
             add_order_event(symbol, side, "Blocked", str(exc)[:240])
             add_log(f"Auto {side.upper()} blocked before submission for {symbol}: {str(exc)[:180]}", "warning")
         except Exception as exc:
-            # Retry transient position/API failures on the same candle, but throttle requests.
-            auto_retry_after[symbol] = time.monotonic() + 5.0
+            # Retry this candle after a short throttle; a newer candle is always eligible immediately.
+            auto_retry_candle[symbol] = candle_time
+            auto_retry_after[symbol] = time.monotonic() + 2.0
             add_order_event(symbol, side, "Rejected", str(exc)[:240])
             add_log(f"Auto {side.upper()} failed for {symbol}: {str(exc)[:180]}", "error")
         finally:
@@ -847,6 +1068,7 @@ async def start(body: ScanRequest):
     auto_execution["armed"] = False
     last_auto_candle.clear()
     auto_retry_after.clear()
+    auto_retry_candle.clear()
     scan_config = {"settings": {**body.dict(), "symbols": symbols}, "environment": (credentials or {}).get("environment", "india")}
     if scan_task and not scan_task.done():
         scan_task.cancel()
