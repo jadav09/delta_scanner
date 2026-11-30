@@ -827,44 +827,68 @@ async def _get_product_for_symbol(symbol: str) -> dict[str, Any]:
 
 
 async def _close_symbol_position(symbol: str, product_id: int) -> None:
-    """Close only this product's current position with a reduce-only market order."""
-    if trade_client is None or not auto_execution["armed"]:
-        raise RuntimeError("Auto execution stopped before position close.")
-    position = await run_trade_call(trade_client.get_position, product_id)
-    size = int(float(position.get("size") or 0))
-    if size == 0:
-        return
-    close_side = "sell" if size > 0 else "buy"
-    payload = {
-        "product_id": product_id,
-        "product_symbol": symbol,
-        "size": abs(size),
-        "side": close_side,
-        "order_type": "market_order",
-        "time_in_force": "ioc",
-        "mmp": "disabled",
-        "post_only": False,
-        "reduce_only": True,
-        "client_order_id": f"rv{int(time.time() * 1000)}"[:32],
-        "cancel_orders_accepted": False,
-    }
-    response = await run_trade_call(trade_client._private_request, "POST", "/v2/orders", payload)
-    close_id, close_state, _ = _parse_delta_order_response(response)
-    add_order_event(symbol, close_side, "Closing", f"Reduce-only close submitted for {abs(size)} contract(s).", close_id)
-    # Never open the reverse side until Delta's real-time position endpoint confirms flat.
-    deadline = time.monotonic() + 15
-    while time.monotonic() < deadline:
-        await asyncio.sleep(0.5)
-        if trade_client is None:
-            raise RuntimeError("Delta disconnected while confirming position close.")
-        latest_position = await run_trade_call(trade_client.get_position, product_id)
-        remaining = int(float(latest_position.get("size") or 0))
-        if remaining == 0:
-            add_order_event(symbol, close_side, "Closed", "Delta confirms the position is flat.", close_id)
-            add_log(f"{symbol} position closed before reversal; Delta confirms zero size.", "success")
-            return
-    auto_execution["armed"] = False
-    raise RuntimeError(f"Close order {close_id} ({close_state}) was sent, but Delta did not confirm a flat position within 15 seconds. Algo disarmed; inspect Delta before acting.")
+    """Keep sending reduce-only IOC closes until Delta confirms zero position.
+
+    Auto Execution remains armed during a reversal. The caller can submit the
+    opposite entry only after this function returns successfully.
+    """
+    while True:
+        if trade_client is None or not auto_execution["armed"]:
+            raise RuntimeError("Delta disconnected or Auto Execution was manually disarmed during position close.")
+
+        try:
+            # Always read the real-time position and close only its remaining size.
+            position = await run_trade_call(trade_client.get_position, product_id)
+            size = int(float(position.get("size") or 0))
+            if size == 0:
+                add_order_event(symbol, "close", "Closed", "Delta confirms the position is flat.")
+                add_log(f"{symbol} position closed; Delta confirms zero size. Reversal can proceed.", "success")
+                return
+
+            close_side = "sell" if size > 0 else "buy"
+            payload = {
+                "product_id": product_id,
+                "product_symbol": symbol,
+                "size": abs(size),
+                "side": close_side,
+                "order_type": "market_order",
+                "time_in_force": "ioc",
+                "mmp": "disabled",
+                "post_only": False,
+                "reduce_only": True,
+                "client_order_id": f"rv{int(time.time() * 1000)}"[:32],
+                "cancel_orders_accepted": False,
+            }
+            response = await run_trade_call(
+                trade_client._private_request, "POST", "/v2/orders", payload
+            )
+            close_id, close_state, _ = _parse_delta_order_response(response)
+            add_order_event(
+                symbol, close_side, "Closing",
+                f"Reduce-only IOC close submitted for {abs(size)} contract(s). Checking live position again.",
+                close_id,
+            )
+            add_log(
+                f"{symbol}: reduce-only {close_side.upper()} close submitted for {abs(size)} contract(s); "
+                "waiting for Delta's zero-size confirmation.",
+                "warning",
+            )
+            # IOC orders execute immediately or cancel the unfilled remainder.
+            # Re-read the live position before submitting any further close.
+            await asyncio.sleep(0.75)
+
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            # Never send the opposite entry while the position is uncertain.
+            # Keep ARM enabled and retry after a pause; disconnect/manual disarm
+            # is handled by the check at the top of the next iteration.
+            add_log(
+                f"{symbol}: close not confirmed; Auto Execution remains armed. "
+                f"Retrying after error: {str(exc)[:160]}",
+                "warning",
+            )
+            await asyncio.sleep(2.0)
 
 
 async def process_auto_signals(rows: list[dict[str, Any]]) -> None:
