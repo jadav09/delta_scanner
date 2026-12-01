@@ -658,50 +658,44 @@ async def _preflight_order_margin(symbol: str, quantity: int, reference_price: f
         )
 
 def _parse_delta_order_response(response: Any) -> tuple[str, str, dict[str, Any]]:
-    """Validate and extract the documented Delta POST /v2/orders response."""
+    """Validate an order response, including IOC cancellation after a partial fill."""
     if not isinstance(response, dict) or response.get("success") is not True:
         raise RuntimeError("Delta returned an unsuccessful or invalid order response.")
-
     order = response.get("result")
     if not isinstance(order, dict):
         raise RuntimeError("Delta order response has no result object; order status is uncertain.")
-
     order_id = order.get("id")
     state = str(order.get("state") or "").lower()
-
     if order_id is None:
         raise RuntimeError("Delta response has no order ID; inspect Delta order history before retrying.")
-
-    if state not in {"open", "pending", "closed"}:
+    if state not in {"open", "pending", "closed", "cancelled", "canceled"}:
         raise RuntimeError(
             f"Delta returned order {order_id} with unexpected state '{state or 'missing'}'. "
             "Inspect Delta order history before retrying."
         )
-
     return str(order_id), state, order
 
 
 async def _submit_signal_order(symbol: str, side: str, reference_price: float, config: dict[str, Any]) -> dict[str, Any]:
+    """Submit at most two capped IOC entries, then protect the actual filled position."""
     if trade_client is None:
         raise RuntimeError("Delta account disconnected before order placement.")
     environment = (credentials or {}).get("environment", "india")
     if environment != "india":
         raise RuntimeError("Automated orders are restricted to Delta Exchange India Production.")
-    stop_loss_pct = float(config["stop_loss_pct"])
-    target_pct = float(config["target_pct"])
+    if side not in {"buy", "sell"}:
+        raise ValueError("Unsupported entry side.")
+
+    stop_loss_pct = Decimal(str(config["stop_loss_pct"]))
+    target_pct = Decimal(str(config["target_pct"]))
     leverage = int(config["leverage"])
     margin_budget_inr = float(config.get("margin_budget_inr", 25.0))
-    quantity = 1  # resolved from live contract specifications below
-    if side == "buy":
-        stop_loss = reference_price * (1 - stop_loss_pct / 100)
-        target = reference_price * (1 + target_pct / 100)
-    else:
-        stop_loss = reference_price * (1 + stop_loss_pct / 100)
-        target = reference_price * (1 - target_pct / 100)
-    async with httpx.AsyncClient(transport=delta_http_transport()) as client:
-        response = await client.get(f"{BASE_URLS[environment]}/v2/products/{symbol}", timeout=10)
-        response.raise_for_status()
-        product = response.json().get("result", {})
+
+    async with httpx.AsyncClient(transport=delta_http_transport(), timeout=10) as market:
+        product_response = await market.get(f"{BASE_URLS[environment]}/v2/products/{symbol}")
+        product_response.raise_for_status()
+        product = product_response.json().get("result", {})
+
     product_type = product.get("product_type") or product.get("contract_type")
     if product_type not in {"futures", "perpetual_futures"}:
         raise ValueError(f"{symbol} is not a futures contract.")
@@ -710,104 +704,236 @@ async def _submit_signal_order(symbol: str, side: str, reference_price: float, c
     product_id = product.get("id") or product.get("product_id")
     if product_id is None:
         raise ValueError(f"Delta returned no product ID for {symbol}.")
-    quantity, estimated_margin_inr = _quantity_from_inr_budget(
-        margin_budget_inr, reference_price, leverage, product
-    )
-    one_lot_margin_inr = _estimated_margin_for_quantity(1, reference_price, leverage, product) * _settlement_to_inr_rate(product)
-    tick_size = product.get("tick_size")
-    if tick_size:
-        tick = Decimal(str(tick_size))
-        if tick > 0:
-            stop_rounding, target_rounding = (ROUND_DOWN, ROUND_UP) if side == "buy" else (ROUND_UP, ROUND_DOWN)
-            stop_loss = float((Decimal(str(stop_loss)) / tick).quantize(Decimal("1"), rounding=stop_rounding) * tick)
-            target = float((Decimal(str(target)) / tick).quantize(Decimal("1"), rounding=target_rounding) * tick)
-    if side == "buy" and not stop_loss < reference_price < target:
-        raise ValueError("Stop/target percentages are too small for this contract's tick size.")
-    if side == "sell" and not target < reference_price < stop_loss:
-        raise ValueError("Stop/target percentages are too small for this contract's tick size.")
-    if not auto_execution["armed"] or trade_client is None:
-        raise RuntimeError("Auto execution was stopped before the order could be submitted.")
-    await _preflight_order_margin(symbol, quantity, reference_price, leverage, product)
-    # Delta applies order leverage per product; this may affect other open orders for it.
-    await run_trade_call(trade_client._private_request, "POST", f"/v2/products/{product_id}/orders/leverage", {"leverage": leverage})
-    if not auto_execution["armed"] or trade_client is None:
-        raise RuntimeError("Auto execution was stopped before the order could be submitted.")
-    # The installed Tradehull.place_bracket_order helper always sends
-    # bracket_stop_loss_limit_price (defaulting it to the trigger price),
-    # which creates a stop-limit and can leave the exit unfilled after a gap.
-    # Delta treats an SL without a limit price as a stop-market order.
-    payload = {
-        "product_symbol": symbol,
-        "size": quantity,
-        "side": side,
-        "order_type": "market_order",
-        "time_in_force": "gtc",
-        "mmp": "disabled",
-        "post_only": False,
-        "reduce_only": False,
-        "bracket_stop_trigger_method": "last_traded_price",
-        "client_order_id": f"bo{int(time.time() * 1000)}"[:32],
-        "cancel_orders_accepted": False,
-        "bracket_stop_loss_price": str(stop_loss),
-        "bracket_take_profit_price": str(target),
-        "bracket_take_profit_limit_price": str(target),
-    }
-    # Deliberately omit bracket_stop_loss_limit_price: Delta's market SL
-    # executes at the best available price after the last-traded-price trigger.
-    response = await run_trade_call(trade_client._private_request, "POST", "/v2/orders", payload)
-    order_id, order_status, submitted_order = _parse_delta_order_response(response)
 
-    # Verify the saved order from Delta itself rather than trusting the POST echo.
+    async def live_market_snapshot() -> tuple[Decimal, Decimal, Decimal]:
+        """Return fresh LTP, best ask and best bid from Delta public REST endpoints."""
+        async with httpx.AsyncClient(transport=delta_http_transport(), timeout=8) as market:
+            ticker_resp, book_resp = await asyncio.gather(
+                market.get(f"{BASE_URLS[environment]}/v2/tickers/{symbol}"),
+                market.get(f"{BASE_URLS[environment]}/v2/l2orderbook/{symbol}"),
+            )
+            ticker_resp.raise_for_status()
+            book_resp.raise_for_status()
+            ticker = ticker_resp.json().get("result", {})
+            book = book_resp.json().get("result", {})
+        ltp = Decimal(str(ticker.get("close") or "0"))
+        asks = book.get("sell") or []
+        bids = book.get("buy") or []
+        if ltp <= 0 or not asks or not bids:
+            raise RuntimeError(f"Delta returned incomplete live ticker/orderbook data for {symbol}; entry skipped.")
+        best_ask = Decimal(str(asks[0].get("price") or "0"))
+        best_bid = Decimal(str(bids[0].get("price") or "0"))
+        if best_ask <= 0 or best_bid <= 0:
+            raise RuntimeError(f"Delta returned invalid best ask/bid for {symbol}; entry skipped.")
+        return ltp, best_ask, best_bid
+
+    ltp, _, _ = await live_market_snapshot()
+    quantity, estimated_margin_inr = _quantity_from_inr_budget(
+        margin_budget_inr, float(ltp), leverage, product
+    )
+    one_lot_margin_inr = _estimated_margin_for_quantity(
+        1, float(ltp), leverage, product
+    ) * _settlement_to_inr_rate(product)
+    await _preflight_order_margin(symbol, quantity, float(ltp), leverage, product)
+
+    tick_size = Decimal(str(product.get("tick_size") or "0"))
+    if tick_size <= 0:
+        raise RuntimeError(f"Delta returned an invalid tick size for {symbol}; order not sent.")
+
+    if not auto_execution["armed"] or trade_client is None:
+        raise RuntimeError("Auto execution was stopped before the order could be submitted.")
+    await run_trade_call(
+        trade_client._private_request,
+        "POST",
+        f"/v2/products/{product_id}/orders/leverage",
+        {"leverage": leverage},
+    )
+
+    accepted_order_id = None
+    accepted_order = None
+    filled_size = 0
+    average_fill = Decimal("0")
+    attempts = (Decimal("0.0005"), Decimal("0.0010"))
+
+    for attempt_index, cap_fraction in enumerate(attempts, start=1):
+        if not auto_execution["armed"] or trade_client is None:
+            raise RuntimeError("Auto execution was stopped before the order could be submitted.")
+        current_ltp, best_ask, best_bid = await live_market_snapshot()
+        if side == "buy":
+            max_price = current_ltp * (Decimal("1") + cap_fraction)
+            raw_limit = min(best_ask, max_price)
+            limit_price = (raw_limit / tick_size).to_integral_value(rounding=ROUND_DOWN) * tick_size
+            if limit_price <= 0 or limit_price > max_price:
+                raise RuntimeError("BUY limit price could not be kept within the configured LTP cap.")
+        else:
+            min_price = current_ltp * (Decimal("1") - cap_fraction)
+            raw_limit = max(best_bid, min_price)
+            limit_price = (raw_limit / tick_size).to_integral_value(rounding=ROUND_UP) * tick_size
+            if limit_price < min_price:
+                raise RuntimeError("SELL limit price could not be kept within the configured LTP floor.")
+
+        payload = {
+            "product_id": int(product_id),
+            "product_symbol": symbol,
+            "size": quantity,
+            "side": side,
+            "order_type": "limit_order",
+            "limit_price": str(limit_price),
+            "time_in_force": "ioc",
+            "mmp": "disabled",
+            "post_only": False,
+            "reduce_only": False,
+            "client_order_id": f"ji{int(time.time() * 1000)}{attempt_index}"[:32],
+            "cancel_orders_accepted": False,
+        }
+        try:
+            response = await run_trade_call(
+                trade_client._private_request, "POST", "/v2/orders", payload
+            )
+            order_id, order_state, _ = _parse_delta_order_response(response)
+        except Exception as exc:
+            detail = (
+                f"{symbol} IOC attempt {attempt_index} response is uncertain; no blind retry was sent. "
+                f"Check Delta order history. {str(exc)[:160]}"
+            )
+            add_order_event(symbol, side, "Unverified", detail)
+            add_log(detail, "error")
+            raise UnverifiedOrderError(symbol, None, detail) from exc
+
+        try:
+            order_data = await run_trade_call(trade_client.get_order, order_id)
+        except Exception as exc:
+            detail = (
+                f"IOC order {order_id} was submitted but its fill could not be verified; "
+                f"symbol blocked to prevent duplicate entry. {str(exc)[:150]}"
+            )
+            add_order_event(symbol, side, "Unverified", detail, order_id)
+            add_log(detail, "error")
+            raise UnverifiedOrderError(symbol, order_id, detail) from exc
+
+        try:
+            order_size = int(order_data.get("size"))
+            unfilled_size = int(order_data.get("unfilled_size"))
+            this_filled = order_size - unfilled_size
+            if order_size != quantity or this_filled < 0 or this_filled > quantity:
+                raise ValueError("Unexpected size/unfilled_size returned by Delta.")
+            this_average = Decimal(str(order_data.get("average_fill_price") or "0"))
+            if this_filled > 0 and this_average <= 0:
+                raise ValueError("Delta did not return an average fill price for a filled IOC order.")
+        except Exception as exc:
+            detail = f"Could not safely verify IOC fill details for order {order_id}: {str(exc)[:150]}"
+            add_order_event(symbol, side, "Unverified", detail, order_id)
+            add_log(detail, "error")
+            raise UnverifiedOrderError(symbol, order_id, detail) from exc
+
+        add_log(
+            f"{symbol} {side.upper()} IOC attempt {attempt_index}/2: limit {limit_price}, "
+            f"LTP {current_ltp}, state {order_state}, filled {this_filled}/{quantity}.",
+            "info",
+        )
+        if this_filled > 0:
+            accepted_order_id = order_id
+            accepted_order = order_data
+            filled_size = this_filled
+            average_fill = this_average
+            # A partial IOC fill is protected as-is; its unfilled remainder is cancelled by IOC.
+            break
+        if attempt_index == 1:
+            add_log(f"{symbol}: first IOC attempt had zero fill; trying final 0.10% cap.", "warning")
+
+    if filled_size == 0 or accepted_order_id is None:
+        detail = f"{symbol} {side.upper()} skipped: both capped IOC attempts had zero fill; no pending order remains."
+        add_order_event(symbol, side, "Skipped", detail)
+        add_log(detail, "warning")
+        return {"status": "skipped", "order_id": None, "quantity": 0}
+
+    # Derive the protective levels from the exchange-reported average fill, never candle close/LTP.
+    if side == "buy":
+        raw_stop = average_fill * (Decimal("1") - stop_loss_pct / Decimal("100"))
+        raw_target = average_fill * (Decimal("1") + target_pct / Decimal("100"))
+        stop_loss = (raw_stop / tick_size).to_integral_value(rounding=ROUND_DOWN) * tick_size
+        target = (raw_target / tick_size).to_integral_value(rounding=ROUND_UP) * tick_size
+        actual_sl_pct = (average_fill - stop_loss) / average_fill * Decimal("100")
+        actual_tp_pct = (target - average_fill) / average_fill * Decimal("100")
+    else:
+        raw_stop = average_fill * (Decimal("1") + stop_loss_pct / Decimal("100"))
+        raw_target = average_fill * (Decimal("1") - target_pct / Decimal("100"))
+        stop_loss = (raw_stop / tick_size).to_integral_value(rounding=ROUND_UP) * tick_size
+        target = (raw_target / tick_size).to_integral_value(rounding=ROUND_DOWN) * tick_size
+        actual_sl_pct = (stop_loss - average_fill) / average_fill * Decimal("100")
+        actual_tp_pct = (average_fill - target) / average_fill * Decimal("100")
+
+    # Preserve the previously agreed proportional tolerance: SL 0.98x–1.06x,
+    # target 0.98x–1.02x of configured percentages (e.g. 0.49–0.53% and 1.96–2.04%).
+    tolerance_warnings = []
+    if not (stop_loss_pct * Decimal("0.98") <= actual_sl_pct <= stop_loss_pct * Decimal("1.06")):
+        tolerance_warnings.append(
+            f"tick-rounded SL risk {actual_sl_pct:.5f}% is outside the agreed range for {stop_loss_pct}%"
+        )
+    if not (target_pct * Decimal("0.98") <= actual_tp_pct <= target_pct * Decimal("1.02")):
+        tolerance_warnings.append(
+            f"tick-rounded target {actual_tp_pct:.5f}% is outside the agreed range for {target_pct}%"
+        )
+
+    # Delta's exchange-side position bracket triggers from live last-traded-price,
+    # independently of scanner candle closes. Both exits are market orders.
+    bracket_payload = {
+        "product_id": int(product_id),
+        "product_symbol": symbol,
+        "stop_loss_order": {"order_type": "market_order", "stop_price": str(stop_loss)},
+        "take_profit_order": {"order_type": "market_order", "stop_price": str(target)},
+        "bracket_stop_trigger_method": "last_traded_price",
+    }
     try:
-        order_data = await run_trade_call(trade_client.get_order, order_id)
+        bracket_response = await run_trade_call(
+            trade_client._private_request, "POST", "/v2/orders/bracket", bracket_payload
+        )
+        if not isinstance(bracket_response, dict) or bracket_response.get("success") is not True:
+            raise RuntimeError("Delta did not confirm bracket creation.")
+        position = await run_trade_call(trade_client.get_position, int(product_id))
+        live_size = int(float(position.get("size") or 0))
+        expected_sign = 1 if side == "buy" else -1
+        if live_size == 0 or (1 if live_size > 0 else -1) != expected_sign:
+            raise RuntimeError(f"Delta live position size {live_size} does not confirm the filled {side} position.")
     except Exception as exc:
         detail = (
-            f"Order {order_id} may have been accepted, but Delta order details could not be re-fetched: "
-            f"{str(exc)[:180]}. This symbol is blocked from new entries until Delta confirms it is flat."
+            f"Entry {accepted_order_id} filled {filled_size}/{quantity}, but live SL/TP bracket "
+            f"could not be confirmed. This symbol is blocked; check/close the position in Delta immediately. "
+            f"Reason: {str(exc)[:140]}"
         )
-        add_order_event(symbol, side, "Unverified", detail, order_id)
+        add_order_event(symbol, side, "Unverified", detail, accepted_order_id)
         add_log(detail, "error")
-        raise UnverifiedOrderError(symbol, order_id, detail) from exc
+        raise UnverifiedOrderError(symbol, accepted_order_id, detail) from exc
 
-    expected_brackets = {
-        "bracket_stop_loss_price": stop_loss,
-        "bracket_take_profit_price": target,
-    }
-    bracket_errors = []
-    bracket_flag = order_data.get("bracket_order")
-    # Delta may omit this flag in order-detail responses. An explicit False is
-    # a failure; a missing flag is acceptable only if both exact trigger prices
-    # below are returned and match the submitted values.
-    if bracket_flag is False:
-        bracket_errors.append("bracket_order: Delta explicitly returned False")
-    for field, expected in expected_brackets.items():
-        actual = order_data.get(field)
-        try:
-            if actual is None or Decimal(str(actual)) != Decimal(str(expected)):
-                bracket_errors.append(f"{field}: expected {expected}, received {actual}")
-        except Exception:
-            bracket_errors.append(f"{field}: invalid value {actual!r}")
-
-    if bracket_errors:
-        detail = (
-            f"Order {order_id} may have been accepted, but protective bracket verification failed: "
-            + "; ".join(bracket_errors)
-            + ". Auto Execution remains armed, but this symbol is blocked from new entries until Delta confirms it is flat."
-        )
-        add_order_event(symbol, side, "Unverified", detail, order_id)
-        add_log(detail, "error")
-        raise UnverifiedOrderError(symbol, order_id, detail)
-
-    if bracket_flag is None:
+    detail = (
+        f"{filled_size}/{quantity} contract(s) filled at average {average_fill}; "
+        f"IOC remainder cancelled; live LTP bracket confirmed · SL {stop_loss} ({actual_sl_pct:.4f}%) "
+        f"· TP {target} ({actual_tp_pct:.4f}%)."
+    )
+    add_order_event(symbol, side, "Accepted", detail, accepted_order_id)
+    if tolerance_warnings:
         add_log(
-            f"Delta omitted bracket_order flag for {order_id}; exact SL/TP trigger prices were verified from order details.",
+            f"{symbol}: exchange tick size prevents the configured SL/TP tolerance: "
+            + "; ".join(tolerance_warnings),
             "warning",
         )
-
-    result = {"status": order_status, "order_id": order_id, "entry": response, "bracket": order_data}
-    add_order_event(symbol, side, "Accepted", f"{quantity} contract(s) · estimated margin ₹{estimated_margin_inr:.2f} (₹{one_lot_margin_inr:.2f}/lot); bracket order {order_status}; SL {stop_loss:g}, target {target:g}.", order_id)
-    add_log(f"Auto {side.upper()} bracket accepted: {quantity} {symbol} · margin budget ₹{margin_budget_inr:g} · estimated margin ₹{estimated_margin_inr:.2f} (₹{one_lot_margin_inr:.2f}/lot) · {leverage}x · SL {stop_loss_pct:g}% ({stop_loss:g}) · target {target_pct:g}% ({target:g}) · ID {order_id or 'pending'} · {order_status}.", "success")
-    return {"status": order_status, "order_id": order_id, "quantity": quantity, "estimated_margin_inr": float(estimated_margin_inr), "stop_loss": stop_loss, "target": target}
+    add_log(
+        f"Auto {side.upper()} protected: {symbol} · {detail} · estimated margin ₹{estimated_margin_inr:.2f} "
+        f"(₹{one_lot_margin_inr:.2f}/lot) · {leverage}x · order {accepted_order_id}.",
+        "success",
+    )
+    return {
+        "status": str(accepted_order.get("state") or "accepted"),
+        "order_id": accepted_order_id,
+        "quantity": filled_size,
+        "requested_quantity": quantity,
+        "average_fill_price": float(average_fill),
+        "estimated_margin_inr": float(estimated_margin_inr),
+        "stop_loss": float(stop_loss),
+        "target": float(target),
+        "stop_loss_pct_actual": float(actual_sl_pct),
+        "target_pct_actual": float(actual_tp_pct),
+    }
 
 
 async def submit_signal_order(symbol: str, side: str, reference_price: float, config: dict[str, Any]) -> dict[str, Any]:
