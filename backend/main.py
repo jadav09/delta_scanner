@@ -1140,8 +1140,18 @@ async def process_auto_signals(rows: list[dict[str, Any]]) -> None:
                 if size:
                     current_side = "buy" if size > 0 else "sell"
                     if current_side != side:
-                        add_log(f"Opposite {side.upper()} signal on {symbol}; closing existing {current_side.upper()} position first.", "warning")
-                        await _close_symbol_position(symbol, product_id)
+                        last_auto_candle[symbol] = candle_time
+                        auto_retry_after.pop(symbol, None)
+                        auto_retry_candle.pop(symbol, None)
+                        add_order_event(
+                            symbol, side, "Skipped",
+                            f"Opposite {side.upper()} signal ignored; existing {current_side.upper()} position remains open. No reverse entry submitted.",
+                        )
+                        add_log(
+                            f"{symbol}: opposite {side.upper()} signal ignored because {current_side.upper()} position is open; no auto-close or reverse entry.",
+                            "info",
+                        )
+                        continue
 
             if not auto_execution["armed"] or trade_client is None:
                 continue
