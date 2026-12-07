@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Activity, AudioLines, Cable, CircleHelp, Clock3, LockKeyhole, Plus, Radio, ScanLine, Settings2, ShieldCheck, Wifi, WifiOff, ShieldAlert, ClipboardList, ShoppingCart, X, Siren } from 'lucide-react';
 
-const API = 'http://127.0.0.1:8000/api';
+const API = '/delta_scanner/api';
 const initialSymbols = ['ETHUSD','XRPUSD','AVAXUSD'];
 const legacyMarketDefaults = {margin_budget_inr:25,leverage:10,stop_loss_pct:1,target_pct:2};
 const newMarketDefaults = {margin_budget_inr:25,leverage:25,stop_loss_pct:0.5,target_pct:2};
