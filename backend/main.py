@@ -393,6 +393,31 @@ async def fetch_candles(client: httpx.AsyncClient, base_url: str, symbol: str, s
     return classify(symbol, candles, settings)
 
 
+async def validate_futures_market(client: httpx.AsyncClient, base_url: str, symbol: str) -> tuple[bool, str]:
+    """Verify a Watchlist symbol against Delta's public live futures product endpoint."""
+    try:
+        response = await client.get(f"{base_url}/v2/products/{symbol}", timeout=10)
+        if response.status_code == 404:
+            return False, "Delta Exchange does not list this market (product not found)."
+        response.raise_for_status()
+        payload = response.json()
+        product = payload.get("result") if isinstance(payload, dict) else None
+        if not isinstance(product, dict) or not product.get("id"):
+            return False, "Delta did not return a valid product for this symbol."
+        product_type = product.get("product_type") or product.get("contract_type")
+        if product_type not in {"futures", "perpetual_futures"}:
+            return False, f"Delta product type is {product_type or 'unknown'}, not a futures/perpetual market."
+        if product.get("state") != "live":
+            return False, f"Delta market state is {product.get('state') or 'unknown'}, not live."
+        if product.get("trading_status", "operational") != "operational":
+            return False, f"Delta trading status is {product.get('trading_status') or 'unknown'}, not operational."
+        return True, ""
+    except httpx.HTTPStatusError as exc:
+        return False, f"Delta product lookup returned HTTP {exc.response.status_code}."
+    except (httpx.HTTPError, ValueError, KeyError) as exc:
+        return False, f"Could not verify this market with Delta: {str(exc)[:120]}"
+
+
 async def scan_loop() -> None:
     global latest
     env = scan_config.get("environment", "india")
@@ -401,10 +426,11 @@ async def scan_loop() -> None:
         while True:
             started = time.monotonic()
             settings = Settings(**scan_config["settings"])
-            results = await asyncio.gather(*(fetch_candles(client, base_url, symbol, settings) for symbol in settings.symbols), return_exceptions=True)
+            monitored_symbols = list(scan_config.get("valid_symbols") or [])
+            results = await asyncio.gather(*(fetch_candles(client, base_url, symbol, settings) for symbol in monitored_symbols), return_exceptions=True)
             rows = []
             errors = []
-            for symbol, result in zip(settings.symbols, results):
+            for symbol, result in zip(monitored_symbols, results):
                 if isinstance(result, Exception):
                     errors.append(f"{symbol}: {str(result)[:120]}")
                 else:
@@ -456,7 +482,7 @@ async def status():
 async def arm_auto_execution(body: AutoExecutionRequest):
     if not body.confirmed:
         raise HTTPException(400, "Acknowledge and confirm automated order execution first.")
-    configured_symbols = list(dict.fromkeys(str(s).strip().upper() for s in (scan_config.get("settings") or {}).get("symbols", []) if str(s).strip()))
+    configured_symbols = list(dict.fromkeys(scan_config.get("valid_symbols") or []))
     if not configured_symbols:
         raise HTTPException(409, "Add at least one market to Watchlist and restart the scanner before arming.")
     supplied = body.symbol_settings or {}
@@ -506,8 +532,8 @@ async def arm_auto_execution(body: AutoExecutionRequest):
 async def update_auto_execution_settings(body: MarketSettingsUpdateRequest):
     if not auto_execution["armed"]:
         raise HTTPException(409, "Arm auto execution before updating active market settings.")
-    configured_symbols = list(dict.fromkeys(str(s).strip().upper() for s in (scan_config.get("settings") or {}).get("symbols", []) if str(s).strip()))
-    if set(body.symbol_settings) != set(configured_symbols):
+    configured_symbols = list(dict.fromkeys(scan_config.get("valid_symbols") or []))
+    if not set(configured_symbols).issubset(set(body.symbol_settings)):
         raise HTTPException(409, "Restart the scanner after changing Watchlist markets.")
     normalized: dict[str, dict[str, Any]] = {}
     for symbol in configured_symbols:
@@ -1273,16 +1299,51 @@ async def start(body: ScanRequest):
     symbols = list(dict.fromkeys(s.strip().upper() for s in body.symbols if s.strip()))
     if not symbols:
         raise HTTPException(400, "Add at least one symbol")
+
+    base_url = BASE_URLS[(credentials or {}).get("environment", "india")]
+    async with httpx.AsyncClient(transport=delta_http_transport(), timeout=10) as market_client:
+        checks = await asyncio.gather(
+            *(validate_futures_market(market_client, base_url, symbol) for symbol in symbols),
+            return_exceptions=True,
+        )
+    valid_symbols: list[str] = []
+    invalid_markets: dict[str, str] = {}
+    for symbol, result in zip(symbols, checks):
+        if isinstance(result, Exception):
+            invalid_markets[symbol] = f"Could not verify this market with Delta: {str(result)[:120]}"
+        elif result[0]:
+            valid_symbols.append(symbol)
+        else:
+            invalid_markets[symbol] = result[1]
+    for symbol, reason in invalid_markets.items():
+        add_log(
+            f"Monitoring skipped for {symbol}: {reason} No candle data, signals, or orders will be generated for this market.",
+            "warning",
+        )
+    if not valid_symbols:
+        add_log("Scanner did not start because none of the Watchlist markets are valid live futures markets on Delta.", "error")
+        raise HTTPException(422, "No valid live futures markets found on Delta. See Session activity for each skipped market and reason.")
+
     auto_execution["armed"] = False
     last_auto_candle.clear()
     auto_retry_after.clear()
     auto_retry_candle.clear()
-    scan_config = {"settings": {**body.dict(), "symbols": symbols}, "environment": (credentials or {}).get("environment", "india")}
+    scan_config = {
+        "settings": {**body.dict(), "symbols": symbols},
+        "valid_symbols": valid_symbols,
+        "invalid_markets": invalid_markets,
+        "environment": (credentials or {}).get("environment", "india"),
+    }
     if scan_task and not scan_task.done():
         scan_task.cancel()
     latest = {"running": True, "rows": [], "timestamp": None, "error": None}
     scan_task = asyncio.create_task(scan_loop())
-    add_log(f"Scanner started for {len(symbols)} markets · timeframe {body.timeframe} · EMA {body.ema_period} · Supertrend {body.supertrend_atr_period}/{body.supertrend_multiplier:g}.")
+    add_log(
+        f"Scanner started: monitoring {len(valid_symbols)} valid Delta futures market(s)"
+        + (f" · skipped {len(invalid_markets)} invalid/unavailable market(s)" if invalid_markets else "")
+        + f" · timeframe {body.timeframe} · EMA {body.ema_period} · Supertrend {body.supertrend_atr_period}/{body.supertrend_multiplier:g}.",
+        "info",
+    )
     return {"running": True}
 
 
