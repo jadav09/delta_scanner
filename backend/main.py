@@ -93,6 +93,10 @@ class AutoExecutionRequest(BaseModel):
     confirmed: bool = False
 
 
+class MarketSettingsUpdateRequest(BaseModel):
+    symbol_settings: dict[str, dict[str, Any]]
+
+
 class ConfirmAction(BaseModel):
     confirmed: bool = False
 
@@ -495,6 +499,30 @@ async def arm_auto_execution(body: AutoExecutionRequest):
             last_auto_candle[row["symbol"]] = int(row["candle_time"])
     summary = " · ".join(f"{symbol}: ₹{cfg['margin_budget_inr']:g}, {cfg['leverage']}x, SL {cfg['stop_loss_pct']:g}%, TG {cfg['target_pct']:g}%" for symbol, cfg in normalized_settings.items())
     add_log(f"Auto execution armed for new candle signals only · {summary}.", "warning")
+    return {"armed": True, "execution": dict(auto_execution)}
+
+
+@app.post("/api/execution/settings")
+async def update_auto_execution_settings(body: MarketSettingsUpdateRequest):
+    if not auto_execution["armed"]:
+        raise HTTPException(409, "Arm auto execution before updating active market settings.")
+    configured_symbols = list(dict.fromkeys(str(s).strip().upper() for s in (scan_config.get("settings") or {}).get("symbols", []) if str(s).strip()))
+    if set(body.symbol_settings) != set(configured_symbols):
+        raise HTTPException(409, "Restart the scanner after changing Watchlist markets.")
+    normalized: dict[str, dict[str, Any]] = {}
+    for symbol in configured_symbols:
+        raw = body.symbol_settings[symbol]
+        try:
+            config = {"margin_budget_inr": float(raw["margin_budget_inr"]), "leverage": int(raw["leverage"]), "stop_loss_pct": float(raw["stop_loss_pct"]), "target_pct": float(raw["target_pct"])}
+        except (KeyError, TypeError, ValueError):
+            raise HTTPException(422, f"Missing or invalid futures settings for {symbol}.")
+        if not (0 < config["margin_budget_inr"] <= 1_000_000_000 and 1 <= config["leverage"] <= 100 and 0 < config["stop_loss_pct"] <= 99.99 and 0 < config["target_pct"] <= 99.99):
+            raise HTTPException(422, f"Futures settings are outside allowed limits for {symbol}.")
+        normalized[symbol] = config
+    # Updating the config only affects subsequent entries. Existing Delta positions and brackets are untouched.
+    auto_execution["symbol_settings"] = normalized
+    summary = " · ".join(f"{symbol}: ₹{cfg['margin_budget_inr']:g}, {cfg['leverage']}x, SL {cfg['stop_loss_pct']:g}%, TG {cfg['target_pct']:g}%" for symbol, cfg in normalized.items())
+    add_log(f"Per-market execution settings updated for future entries only · {summary}.", "info")
     return {"armed": True, "execution": dict(auto_execution)}
 
 
