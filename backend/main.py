@@ -60,6 +60,7 @@ auto_blocked_symbols: dict[str, dict[str, Any]] = {}
 # visible; this guards against a temporarily stale flat-position response.
 auto_entry_orders: dict[str, str] = {}
 auto_tasks: set[asyncio.Task] = set()
+scan_error_state: dict[str, str] = {}
 latest: dict[str, Any] = {"running": False, "rows": [], "timestamp": None, "error": None}
 
 
@@ -432,9 +433,19 @@ async def scan_loop() -> None:
             errors = []
             for symbol, result in zip(monitored_symbols, results):
                 if isinstance(result, Exception):
-                    errors.append(f"{symbol}: {str(result)[:120]}")
+                    reason = str(result)[:160]
+                    errors.append(f"{symbol}: {reason[:120]}")
+                    if scan_error_state.get(symbol) != reason:
+                        add_log(
+                            f"Monitoring unavailable for {symbol}: Delta candle data could not be fetched, so this market is not being monitored. Reason: {reason}",
+                            "warning",
+                        )
+                        scan_error_state[symbol] = reason
                 else:
                     rows.append(result)
+                    if symbol in scan_error_state:
+                        scan_error_state.pop(symbol, None)
+                        add_log(f"Monitoring resumed for {symbol}: Delta candle data is available again.", "success")
             latest = {"running": True, "rows": rows, "timestamp": datetime.now(timezone.utc).isoformat(), "error": "; ".join(errors) or None}
             if rows and auto_execution["armed"]:
                 task = asyncio.create_task(process_auto_signals(rows))
