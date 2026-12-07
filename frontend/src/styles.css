@@ -18,3 +18,19 @@
 @media(max-width:480px){.positions-actions{gap:8px}.button.exit-all{font-size:9px}.order-event{grid-template-columns:auto 1fr auto;gap:5px}.order-event .order-state{grid-row:auto}.order-event time{grid-column:3;grid-row:1}.order-event p{grid-column:2 / -1}.order-result-cell small{max-width:130px}}
 
 .market-settings-list{display:grid;gap:9px;margin-top:12px}.market-settings-card{padding:10px;border:1px solid #223b47;border-radius:9px;background:#091720}.market-settings-title{display:flex;align-items:center;justify-content:space-between;margin-bottom:8px}.market-settings-title b{font:700 10px 'DM Mono',monospace;color:#dce9ed}.market-settings-title span{font-size:8px;color:#6e8792}.market-settings-card .auto-settings{margin-top:0}.market-settings-card .auto-settings label{min-width:0}.market-settings-card .auto-settings input,.market-settings-card .auto-settings select{font:10px 'DM Mono',monospace}.market-settings-error{margin:7px 0 0;color:#ff929c;font-size:9px;line-height:1.4}.market-settings-list+.micro-copy{margin-top:9px}.market-settings-card input:disabled,.market-settings-card select:disabled{opacity:.72}
+
+
+/* Watchlist placement and compact per-market settings */
+.watchlist-panel{margin-bottom:15px}
+.watchlist-panel .market-settings-card .auto-settings{grid-template-columns:repeat(4,minmax(0,1fr));gap:9px}
+.watchlist-panel .market-settings-card .auto-settings label{font-size:9px;line-height:1.25}
+.watchlist-panel .market-settings-card .auto-settings input,
+.watchlist-panel .market-settings-card .auto-settings select{width:100%;min-width:0;height:32px;padding:0 6px;font-size:10px}
+@media(max-width:480px){
+  .watchlist-panel{padding:11px}
+  .watchlist-panel .market-settings-card{padding:8px}
+  .watchlist-panel .market-settings-card .auto-settings{grid-template-columns:repeat(4,minmax(0,1fr));gap:5px}
+  .watchlist-panel .market-settings-card .auto-settings label{font-size:8px;overflow-wrap:anywhere}
+  .watchlist-panel .market-settings-card .auto-settings input,
+  .watchlist-panel .market-settings-card .auto-settings select{height:30px;padding:0 3px;font-size:9px}
+}
