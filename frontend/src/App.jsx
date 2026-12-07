@@ -72,7 +72,7 @@ function App() {
   useEffect(() => {
     try { localStorage.setItem('deltaScannerSettings', JSON.stringify(settings)); } catch {}
   }, [settings]);
-  useEffect(() => { try { localStorage.setItem('deltaScannerMarketExecutionSettings',JSON.stringify(marketSettings)); } catch {} },[marketSettings]);
+  useEffect(() => { if(!marketSettingsHydrated.current)return; try { localStorage.setItem('deltaScannerMarketExecutionSettings',JSON.stringify(marketSettings)); } catch {} },[marketSettings]);
   useEffect(() => { try { localStorage.setItem('deltaScannerWatchlist',JSON.stringify(symbols)); } catch {} },[symbols]);
 
   useEffect(() => {
