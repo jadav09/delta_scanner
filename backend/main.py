@@ -48,7 +48,7 @@ activity_logs: list[dict[str, str]] = []
 order_events: list[dict[str, Any]] = []
 scan_task: asyncio.Task | None = None
 scan_config: dict[str, Any] = {}
-auto_execution: dict[str, Any] = {"armed": False, "quantity": 1, "margin_budget_inr": 25.0, "leverage": 10, "stop_loss_pct": 1.0, "target_pct": 2.0}
+auto_execution: dict[str, Any] = {"armed": False, "quantity": 1, "margin_budget_inr": 25.0, "leverage": 10, "stop_loss_pct": 1.0, "target_pct": 2.0, "symbol_settings": {}}
 last_auto_candle: dict[str, int] = {}
 auto_inflight_symbols: set[str] = set()
 auto_retry_after: dict[str, float] = {}
@@ -89,6 +89,7 @@ class AutoExecutionRequest(BaseModel):
     stop_loss_pct: float = Field(gt=0, le=99.99)
     target_pct: float = Field(gt=0, le=99.99)
     leverage: int = Field(ge=1, le=100)
+    symbol_settings: dict[str, dict[str, Any]] | None = None
     confirmed: bool = False
 
 
@@ -451,6 +452,22 @@ async def status():
 async def arm_auto_execution(body: AutoExecutionRequest):
     if not body.confirmed:
         raise HTTPException(400, "Acknowledge and confirm automated order execution first.")
+    configured_symbols = list(dict.fromkeys(str(s).strip().upper() for s in (scan_config.get("settings") or {}).get("symbols", []) if str(s).strip()))
+    if not configured_symbols:
+        raise HTTPException(409, "Add at least one market to Watchlist and restart the scanner before arming.")
+    supplied = body.symbol_settings or {}
+    normalized_settings: dict[str, dict[str, Any]] = {}
+    for symbol in configured_symbols:
+        raw = supplied.get(symbol)
+        if raw is None:
+            raw = {"margin_budget_inr": body.margin_budget_inr, "leverage": body.leverage, "stop_loss_pct": body.stop_loss_pct, "target_pct": body.target_pct}
+        try:
+            config = {"margin_budget_inr": float(raw["margin_budget_inr"]), "leverage": int(raw["leverage"]), "stop_loss_pct": float(raw["stop_loss_pct"]), "target_pct": float(raw["target_pct"])}
+        except (KeyError, TypeError, ValueError):
+            raise HTTPException(422, f"Missing or invalid futures settings for {symbol}.")
+        if not (0 < config["margin_budget_inr"] <= 1_000_000_000 and 1 <= config["leverage"] <= 100 and 0 < config["stop_loss_pct"] <= 99.99 and 0 < config["target_pct"] <= 99.99):
+            raise HTTPException(422, f"Futures settings are outside allowed limits for {symbol}.")
+        normalized_settings[symbol] = config
     if trade_client is None:
         raise HTTPException(401, "Connect a Delta account first.")
     environment = (credentials or {}).get("environment", "")
@@ -470,12 +487,14 @@ async def arm_auto_execution(body: AutoExecutionRequest):
         "leverage": body.leverage,
         "stop_loss_pct": body.stop_loss_pct,
         "target_pct": body.target_pct,
+        "symbol_settings": normalized_settings,
     })
     # Do not trade signals that were already visible before the explicit arm action.
     for row in latest.get("rows", []):
         if row.get("symbol") and row.get("candle_time"):
             last_auto_candle[row["symbol"]] = int(row["candle_time"])
-    add_log(f"Auto execution armed for new candle signals only · ₹{body.margin_budget_inr:g} margin budget per trade · dynamic lots by contract and price · {body.leverage}x · SL {body.stop_loss_pct:g}% · target {body.target_pct:g}%.", "warning")
+    summary = " · ".join(f"{symbol}: ₹{cfg['margin_budget_inr']:g}, {cfg['leverage']}x, SL {cfg['stop_loss_pct']:g}%, TG {cfg['target_pct']:g}%" for symbol, cfg in normalized_settings.items())
+    add_log(f"Auto execution armed for new candle signals only · {summary}.", "warning")
     return {"armed": True, "execution": dict(auto_execution)}
 
 
@@ -1157,7 +1176,8 @@ async def process_auto_signals(rows: list[dict[str, Any]]) -> None:
                 continue
             # The candle is consumed only after a successful entry, verified reversal,
             # or a deliberate same-side skip. A transient failure remains retryable.
-            submitted = await submit_signal_order(symbol, side, float(row["close"]), dict(auto_execution))
+            symbol_config = dict(auto_execution.get("symbol_settings", {}).get(symbol) or {key: auto_execution[key] for key in ("margin_budget_inr", "leverage", "stop_loss_pct", "target_pct")})
+            submitted = await submit_signal_order(symbol, side, float(row["close"]), symbol_config)
             if submitted.get("order_id") is not None:
                 auto_entry_orders[symbol] = str(submitted["order_id"])
             last_auto_candle[symbol] = candle_time
