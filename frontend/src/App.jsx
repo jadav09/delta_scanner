@@ -25,7 +25,7 @@ const formatConnectionError = (message) => {
 };
 
 function App() {
-  const [symbols, setSymbols] = useState(initialSymbols);
+  const [symbols, setSymbols] = useState(() => { try { const saved=JSON.parse(localStorage.getItem('deltaScannerWatchlist')||'null'); return Array.isArray(saved)?saved:initialSymbols; } catch { return initialSymbols; } });
   const [newSymbol, setNewSymbol] = useState('');
   const [settings, setSettings] = useState(() => {
     try {
@@ -73,6 +73,7 @@ function App() {
     try { localStorage.setItem('deltaScannerSettings', JSON.stringify(settings)); } catch {}
   }, [settings]);
   useEffect(() => { try { localStorage.setItem('deltaScannerMarketExecutionSettings',JSON.stringify(marketSettings)); } catch {} },[marketSettings]);
+  useEffect(() => { try { localStorage.setItem('deltaScannerWatchlist',JSON.stringify(symbols)); } catch {} },[symbols]);
 
   useEffect(() => {
     let alive = true;
