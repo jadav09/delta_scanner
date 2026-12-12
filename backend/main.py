@@ -926,7 +926,7 @@ async def _submit_signal_order(symbol: str, side: str, reference_price: float, c
             raise UnverifiedOrderError(symbol, order_id, detail) from exc
 
         add_log(
-            "f"{symbol} {side.upper()} IOC attempt {attempt_index}/3: limit {limit_price}, "
+            f"{symbol} {side.upper()} IOC attempt {attempt_index}/3: limit {limit_price}, "
             f"LTP {current_ltp}, state {order_state}, filled {this_filled}/{quantity}.",
             "info",
         )
