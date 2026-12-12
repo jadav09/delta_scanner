@@ -993,31 +993,33 @@ async def _submit_signal_order(symbol: str, side: str, reference_price: float, c
             return False
 
     for bracket_attempt in range(1, 4):
-        try:
-            bracket_response = await run_trade_call(
-                trade_client._private_request, "POST", "/v2/orders/bracket", bracket_payload
-            )
-            if not isinstance(bracket_response, dict) or bracket_response.get("success") is not True:
-                raise RuntimeError("Delta did not confirm bracket creation.")
-        except Exception as exc:
-            bracket_errors.append(f"attempt {bracket_attempt}: {str(exc)[:180]}")
-
-        # A successful HTTP response is not enough: verify both live protective legs.
+        # Always inspect Delta first. Never POST another bracket while an existing
+        # bracket/stop leg is visible; this avoids duplicate bracket requests.
         try:
             live_orders = await run_trade_call(trade_client.get_open_orders, int(product_id))
+            try:
+                parent_order = await run_trade_call(trade_client.get_order, accepted_order_id)
+                if isinstance(parent_order, dict):
+                    live_orders.append(parent_order)
+            except Exception as exc:
+                bracket_errors.append(
+                    f"attempt {bracket_attempt}: parent order bracket details unavailable: {str(exc)[:120]}"
+                )
+
             sl_found = False
             tp_found = False
+            protective_state_present = False
             for live_order in live_orders:
-                if int(live_order.get("product_id") or 0) != int(product_id):
+                if int(live_order.get("product_id") or product_id) != int(product_id):
                     continue
                 order_type = live_order.get("stop_order_type")
+                if order_type in {"stop_loss_order", "take_profit_order"} or live_order.get("bracket_order") is True:
+                    protective_state_present = True
                 if order_type == "stop_loss_order" and price_matches(live_order.get("stop_price"), stop_loss):
                     sl_found = True
                 elif order_type == "take_profit_order" and price_matches(live_order.get("stop_price"), target):
                     tp_found = True
 
-                # Delta may expose a position bracket on its parent order instead of
-                # two standalone stop-order rows. Require both bracket prices together.
                 if live_order.get("bracket_order") is True:
                     if price_matches(live_order.get("bracket_stop_loss_price"), stop_loss):
                         sl_found = True
@@ -1027,15 +1029,33 @@ async def _submit_signal_order(symbol: str, side: str, reference_price: float, c
             if sl_found and tp_found:
                 bracket_verified = True
                 break
+
             bracket_errors.append(
-                f"attempt {bracket_attempt}: Delta open orders show SL={'yes' if sl_found else 'no'}, "
+                f"attempt {bracket_attempt}: Delta shows SL={'yes' if sl_found else 'no'}, "
                 f"TP={'yes' if tp_found else 'no'}"
             )
         except Exception as exc:
-            bracket_errors.append(f"attempt {bracket_attempt}: could not verify Delta open orders: {str(exc)[:160]}")
+            # If Delta state cannot be read, do not risk a duplicate POST.
+            bracket_errors.append(
+                f"attempt {bracket_attempt}: could not read existing Delta bracket state: {str(exc)[:160]}"
+            )
+            protective_state_present = True
+
+        # Only create a bracket when Delta confirms that no protective bracket/leg
+        # exists. If a partial/mismatched bracket is visible, wait and re-check it;
+        # never send a second bracket POST over an existing one.
+        if not bracket_verified and not protective_state_present:
+            try:
+                bracket_response = await run_trade_call(
+                    trade_client._private_request, "POST", "/v2/orders/bracket", bracket_payload
+                )
+                if not isinstance(bracket_response, dict) or bracket_response.get("success") is not True:
+                    raise RuntimeError("Delta did not confirm bracket creation.")
+            except Exception as exc:
+                bracket_errors.append(f"attempt {bracket_attempt}: {str(exc)[:180]}")
 
         if bracket_attempt < 3:
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(0.75)
 
     if bracket_verified:
         position = await run_trade_call(trade_client.get_position, int(product_id))
@@ -1057,7 +1077,7 @@ async def _submit_signal_order(symbol: str, side: str, reference_price: float, c
         add_order_event(symbol, side, "Unverified", detail, accepted_order_id)
         add_log(detail, "error")
         try:
-            await _close_symbol_position(symbol, int(product_id))
+            await _emergency_close_unprotected_entry(symbol, int(product_id))
         except Exception as close_exc:
             blocked_detail = (
                 f"{detail} Emergency close also failed: {str(close_exc)[:220]}. "
@@ -1190,6 +1210,72 @@ async def _close_symbol_position(symbol: str, product_id: int) -> None:
                 "warning",
             )
             await asyncio.sleep(2.0)
+
+
+async def _emergency_close_unprotected_entry(symbol: str, product_id: int, max_attempts: int = 3) -> None:
+    """Make bounded reduce-only IOC attempts for an entry that lacks confirmed SL+TP."""
+    last_error = "Delta position did not become flat."
+    for attempt in range(1, max_attempts + 1):
+        if trade_client is None:
+            raise RuntimeError("Delta disconnected during emergency close.")
+        try:
+            position = await run_trade_call(trade_client.get_position, product_id)
+            size = int(float(position.get("size") or 0))
+            if size == 0:
+                add_log(f"{symbol}: emergency close verified; Delta confirms zero position size.", "success")
+                return
+
+            close_side = "sell" if size > 0 else "buy"
+            payload = {
+                "product_id": product_id,
+                "product_symbol": symbol,
+                "size": abs(size),
+                "side": close_side,
+                "order_type": "market_order",
+                "time_in_force": "ioc",
+                "mmp": "disabled",
+                "post_only": False,
+                "reduce_only": True,
+                "client_order_id": f"sl{int(time.time() * 1000)}{attempt}"[:32],
+                "cancel_orders_accepted": False,
+            }
+            response = await run_trade_call(
+                trade_client._private_request, "POST", "/v2/orders", payload
+            )
+            close_id, _, _ = _parse_delta_order_response(response)
+            add_order_event(
+                symbol, close_side, "Closing",
+                f"Emergency reduce-only IOC close attempt {attempt}/{max_attempts}.", close_id,
+            )
+            await asyncio.sleep(0.75)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            last_error = str(exc)[:200]
+            add_log(
+                f"{symbol}: emergency reduce-only IOC close attempt {attempt}/{max_attempts} failed: {last_error}",
+                "error",
+            )
+            if attempt < max_attempts:
+                await asyncio.sleep(0.5)
+
+    # One final exchange-side position read is required before declaring failure.
+    try:
+        position = await run_trade_call(trade_client.get_position, product_id)
+        if int(float(position.get("size") or 0)) == 0:
+            add_log(f"{symbol}: emergency close verified; Delta confirms zero position size.", "success")
+            return
+        last_error = f"Delta still reports open position size {position.get('size')}."
+    except Exception as exc:
+        last_error = f"Final position verification failed: {str(exc)[:160]}"
+
+    critical = (
+        f"CRITICAL: {symbol} remains unprotected after SL/TP verification failure. "
+        f"Emergency reduce-only IOC close was not confirmed after {max_attempts} attempts. "
+        f"{last_error} Symbol is blocked; immediately manage the position in Delta."
+    )
+    add_log(critical, "error")
+    raise RuntimeError(critical)
 
 
 async def process_auto_signals(rows: list[dict[str, Any]]) -> None:
