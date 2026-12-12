@@ -984,7 +984,7 @@ async def _submit_signal_order(symbol: str, side: str, reference_price: float, c
         "bracket_stop_trigger_method": "last_traded_price",
     }
     bracket_verified = False
-    bracket_post_succeeded = False
+    bracket_post_attempted = False
     bracket_errors: list[str] = []
 
     def price_matches(actual: Any, expected: Decimal) -> bool:
@@ -1045,16 +1045,16 @@ async def _submit_signal_order(symbol: str, side: str, reference_price: float, c
         # Only create a bracket when Delta confirms that no protective bracket/leg
         # exists. If a partial/mismatched bracket is visible, wait and re-check it;
         # never send a second bracket POST over an existing one.
-        if not bracket_verified and not protective_state_present and not bracket_post_succeeded:
+        if not bracket_verified and not protective_state_present and not bracket_post_attempted:
             try:
+                # Mark before sending: even a timeout/error can mean Delta accepted
+                # the request. Never blindly repeat an ambiguous bracket POST.
+                bracket_post_attempted = True
                 bracket_response = await run_trade_call(
                     trade_client._private_request, "POST", "/v2/orders/bracket", bracket_payload
                 )
                 if not isinstance(bracket_response, dict) or bracket_response.get("success") is not True:
                     raise RuntimeError("Delta did not confirm bracket creation.")
-                # A successful POST is sent only once. Subsequent attempts verify
-                # exchange state but never repeat a possibly accepted bracket request.
-                bracket_post_succeeded = True
             except Exception as exc:
                 bracket_errors.append(f"attempt {bracket_attempt}: {str(exc)[:180]}")
 
