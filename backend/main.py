@@ -250,6 +250,21 @@ class DeltaRESTClient:
             raise RuntimeError(f"Delta returned no order details for order {order_id}.")
         return result
 
+    def get_open_orders(self, product_id: int):
+        """Fetch active and pending orders for one product, including protective stops."""
+        orders: list[dict[str, Any]] = []
+        for state in ("open", "pending"):
+            data = self._private_request(
+                "GET", "/v2/orders", params={"product_id": product_id, "state": state}
+            )
+            result = data.get("result", []) if isinstance(data, dict) else []
+            if isinstance(result, dict):
+                result = result.get("orders", [])
+            if not isinstance(result, list):
+                raise RuntimeError(f"Delta returned an invalid {state} orders response.")
+            orders.extend(item for item in result if isinstance(item, dict))
+        return orders
+
     def close(self):
         self.session.close()
 
@@ -968,26 +983,102 @@ async def _submit_signal_order(symbol: str, side: str, reference_price: float, c
         "take_profit_order": {"order_type": "market_order", "stop_price": str(target)},
         "bracket_stop_trigger_method": "last_traded_price",
     }
-    try:
-        bracket_response = await run_trade_call(
-            trade_client._private_request, "POST", "/v2/orders/bracket", bracket_payload
-        )
-        if not isinstance(bracket_response, dict) or bracket_response.get("success") is not True:
-            raise RuntimeError("Delta did not confirm bracket creation.")
+    bracket_verified = False
+    bracket_errors: list[str] = []
+
+    def price_matches(actual: Any, expected: Decimal) -> bool:
+        try:
+            return Decimal(str(actual)) == expected
+        except Exception:
+            return False
+
+    for bracket_attempt in range(1, 4):
+        try:
+            bracket_response = await run_trade_call(
+                trade_client._private_request, "POST", "/v2/orders/bracket", bracket_payload
+            )
+            if not isinstance(bracket_response, dict) or bracket_response.get("success") is not True:
+                raise RuntimeError("Delta did not confirm bracket creation.")
+        except Exception as exc:
+            bracket_errors.append(f"attempt {bracket_attempt}: {str(exc)[:180]}")
+
+        # A successful HTTP response is not enough: verify both live protective legs.
+        try:
+            live_orders = await run_trade_call(trade_client.get_open_orders, int(product_id))
+            sl_found = False
+            tp_found = False
+            for live_order in live_orders:
+                if int(live_order.get("product_id") or 0) != int(product_id):
+                    continue
+                order_type = live_order.get("stop_order_type")
+                if order_type == "stop_loss_order" and price_matches(live_order.get("stop_price"), stop_loss):
+                    sl_found = True
+                elif order_type == "take_profit_order" and price_matches(live_order.get("stop_price"), target):
+                    tp_found = True
+
+                # Delta may expose a position bracket on its parent order instead of
+                # two standalone stop-order rows. Require both bracket prices together.
+                if live_order.get("bracket_order") is True:
+                    if price_matches(live_order.get("bracket_stop_loss_price"), stop_loss):
+                        sl_found = True
+                    if price_matches(live_order.get("bracket_take_profit_price"), target):
+                        tp_found = True
+
+            if sl_found and tp_found:
+                bracket_verified = True
+                break
+            bracket_errors.append(
+                f"attempt {bracket_attempt}: Delta open orders show SL={'yes' if sl_found else 'no'}, "
+                f"TP={'yes' if tp_found else 'no'}"
+            )
+        except Exception as exc:
+            bracket_errors.append(f"attempt {bracket_attempt}: could not verify Delta open orders: {str(exc)[:160]}")
+
+        if bracket_attempt < 3:
+            await asyncio.sleep(0.5)
+
+    if bracket_verified:
         position = await run_trade_call(trade_client.get_position, int(product_id))
         live_size = int(float(position.get("size") or 0))
         expected_sign = 1 if side == "buy" else -1
         if live_size == 0 or (1 if live_size > 0 else -1) != expected_sign:
-            raise RuntimeError(f"Delta live position size {live_size} does not confirm the filled {side} position.")
-    except Exception as exc:
+            bracket_verified = False
+            bracket_errors.append(
+                f"Delta live position size {live_size} does not confirm the filled {side} position"
+            )
+
+    if not bracket_verified:
+        reason = "; ".join(bracket_errors[-3:]) or "Delta did not confirm both protective orders."
         detail = (
-            f"Entry {accepted_order_id} filled {filled_size}/{quantity}, but live SL/TP bracket "
-            f"could not be confirmed. This symbol is blocked; check/close the position in Delta immediately. "
-            f"Reason: {str(exc)[:140]}"
+            f"Entry {accepted_order_id} filled {filled_size}/{quantity}, but SL and TP were not both "
+            f"confirmed by Delta after 3 attempts. Emergency reduce-only IOC close will be attempted. "
+            f"Reason: {reason[:420]}"
         )
         add_order_event(symbol, side, "Unverified", detail, accepted_order_id)
         add_log(detail, "error")
-        raise UnverifiedOrderError(symbol, accepted_order_id, detail) from exc
+        try:
+            await _close_symbol_position(symbol, int(product_id))
+        except Exception as close_exc:
+            blocked_detail = (
+                f"{detail} Emergency close also failed: {str(close_exc)[:220]}. "
+                "This symbol is blocked; immediately manage the open position in Delta."
+            )
+            add_log(blocked_detail, "error")
+            raise UnverifiedOrderError(symbol, accepted_order_id, blocked_detail) from close_exc
+
+        skipped_detail = (
+            f"{symbol} entry was closed and marked Skipped because Delta did not confirm both SL and TP "
+            f"after 3 attempts. {reason[:300]}"
+        )
+        add_order_event(symbol, side, "Skipped", skipped_detail, accepted_order_id)
+        add_log(skipped_detail, "warning")
+        return {
+            "status": "skipped",
+            "order_id": accepted_order_id,
+            "quantity": 0,
+            "requested_quantity": quantity,
+            "reason": "Delta did not confirm both SL and TP after 3 attempts; entry closed.",
+        }
 
     detail = (
         f"{filled_size}/{quantity} contract(s) filled at average {average_fill}; "
