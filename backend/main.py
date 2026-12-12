@@ -776,7 +776,7 @@ def _parse_delta_order_response(response: Any) -> tuple[str, str, dict[str, Any]
 
 
 async def _submit_signal_order(symbol: str, side: str, reference_price: float, config: dict[str, Any]) -> dict[str, Any]:
-    """Submit at most two capped IOC entries, then protect the actual filled position."""
+    """Submit up to three capped IOC entries, then protect the actual filled position."""
     if trade_client is None:
         raise RuntimeError("Delta account disconnected before order placement.")
     environment = (credentials or {}).get("environment", "india")
@@ -852,7 +852,7 @@ async def _submit_signal_order(symbol: str, side: str, reference_price: float, c
     accepted_order = None
     filled_size = 0
     average_fill = Decimal("0")
-    attempts = (Decimal("0.0005"), Decimal("0.0010"))
+    attempts = (Decimal("0.0005"), Decimal("0.0010"), Decimal("0.0020"))
 
     for attempt_index, cap_fraction in enumerate(attempts, start=1):
         if not auto_execution["armed"] or trade_client is None:
@@ -926,7 +926,7 @@ async def _submit_signal_order(symbol: str, side: str, reference_price: float, c
             raise UnverifiedOrderError(symbol, order_id, detail) from exc
 
         add_log(
-            f"{symbol} {side.upper()} IOC attempt {attempt_index}/2: limit {limit_price}, "
+            "f"{symbol} {side.upper()} IOC attempt {attempt_index}/3: limit {limit_price}, "
             f"LTP {current_ltp}, state {order_state}, filled {this_filled}/{quantity}.",
             "info",
         )
@@ -938,10 +938,12 @@ async def _submit_signal_order(symbol: str, side: str, reference_price: float, c
             # A partial IOC fill is protected as-is; its unfilled remainder is cancelled by IOC.
             break
         if attempt_index == 1:
-            add_log(f"{symbol}: first IOC attempt had zero fill; trying final 0.10% cap.", "warning")
+            add_log(f"{symbol}: first IOC attempt had zero fill; trying second 0.10% cap.", "warning")
+        elif attempt_index == 2:
+            add_log(f"{symbol}: second IOC attempt had zero fill; trying final 0.20% cap.", "warning")
 
     if filled_size == 0 or accepted_order_id is None:
-        detail = f"{symbol} {side.upper()} skipped: both capped IOC attempts had zero fill; no pending order remains."
+        detail = f"{symbol} {side.upper()} skipped: all three capped IOC attempts had zero fill; no pending order remains."
         add_order_event(symbol, side, "Skipped", detail)
         add_log(detail, "warning")
         return {"status": "skipped", "order_id": None, "quantity": 0}
