@@ -363,9 +363,9 @@ def classify(symbol: str, candles: list[dict[str, Any]], settings: Settings) -> 
     vwap_position = "Above" if close > vwap else "Below" if close < vwap else "At"
 
     # All conditions use the latest completed candle (the forming candle is removed in fetch_candles).
-    if close > vwap and close > ema200 and close > selected_ema and supertrend_signal == "Bullish":
+    if close > vwap and close > ema200 and close > selected_ema and supertrend_signal == "Bullish" and close > supertrend_value:
         signal = "Buy"
-    elif close < vwap and close < ema200 and close < selected_ema and supertrend_signal == "Bearish":
+    elif close < vwap and close < ema200 and close < selected_ema and supertrend_signal == "Bearish" and close < supertrend_value:
         signal = "Sell"
     else:
         signal = "Neutral"
