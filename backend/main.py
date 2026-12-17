@@ -250,6 +250,21 @@ class DeltaRESTClient:
             raise RuntimeError(f"Delta returned no order details for order {order_id}.")
         return result
 
+    def get_open_orders(self, product_id: int):
+        """Fetch active and pending orders for one product, including protective stops."""
+        orders: list[dict[str, Any]] = []
+        for state in ("open", "pending"):
+            data = self._private_request(
+                "GET", "/v2/orders", params={"product_id": product_id, "state": state}
+            )
+            result = data.get("result", []) if isinstance(data, dict) else []
+            if isinstance(result, dict):
+                result = result.get("orders", [])
+            if not isinstance(result, list):
+                raise RuntimeError(f"Delta returned an invalid {state} orders response.")
+            orders.extend(item for item in result if isinstance(item, dict))
+        return orders
+
     def close(self):
         self.session.close()
 
@@ -277,7 +292,10 @@ def _ema_series(values: list[float], period: int) -> list[float]:
 
 
 def _supertrend(candles: list[dict[str, Any]], period: int, multiplier: float) -> tuple[float, str]:
-    """Return the latest Supertrend line and direction using Wilder ATR."""
+    """Return the latest completed-candle Supertrend using Wilder ATR and standard band flips."""
+    if period < 1 or len(candles) < period + 1:
+        raise ValueError("Not enough candle history for Supertrend")
+
     true_ranges: list[float] = []
     for index, candle in enumerate(candles):
         high = float(candle["high"])
@@ -288,16 +306,16 @@ def _supertrend(candles: list[dict[str, Any]], period: int, multiplier: float) -
             previous_close = float(candles[index - 1]["close"])
             true_ranges.append(max(high - low, abs(high - previous_close), abs(low - previous_close)))
 
-    if len(true_ranges) < period + 1:
-        raise ValueError("Not enough candle history for Supertrend")
+    # Wilder ATR starts from the SMA of the first period true ranges.
+    atr = sum(true_ranges[:period]) / period
+    first_index = period - 1
+    first_mid = (float(candles[first_index]["high"]) + float(candles[first_index]["low"])) / 2
+    final_upper = first_mid + multiplier * atr
+    final_lower = first_mid - multiplier * atr
 
-    atr = sum(true_ranges[1:period + 1]) / period
-    middle = (float(candles[period]["high"]) + float(candles[period]["low"])) / 2
-    final_upper = middle + multiplier * atr
-    final_lower = middle - multiplier * atr
-    direction = 1
-
-    for index in range(period + 1, len(candles)):
+    # Standard Supertrend starts in the upper-band (downtrend) state until price flips it.
+    direction = 1  # 1 = bearish/upper band, -1 = bullish/lower band
+    for index in range(first_index + 1, len(candles)):
         atr = (atr * (period - 1) + true_ranges[index]) / period
         candle = candles[index]
         previous = candles[index - 1]
@@ -310,15 +328,15 @@ def _supertrend(candles: list[dict[str, Any]], period: int, multiplier: float) -
         next_upper = basic_upper if basic_upper < final_upper or previous_close > final_upper else final_upper
         next_lower = basic_lower if basic_lower > final_lower or previous_close < final_lower else final_lower
 
-        if direction == 1 and close < next_lower:
-            direction = -1
-        elif direction == -1 and close > next_upper:
-            direction = 1
+        if direction == 1:
+            direction = -1 if close > next_upper else 1
+        else:
+            direction = 1 if close < next_lower else -1
 
         final_upper, final_lower = next_upper, next_lower
 
-    line = final_lower if direction == 1 else final_upper
-    return line, "Bullish" if direction == 1 else "Bearish"
+    line = final_lower if direction == -1 else final_upper
+    return line, "Bullish" if direction == -1 else "Bearish"
 
 
 def classify(symbol: str, candles: list[dict[str, Any]], settings: Settings) -> dict[str, Any]:
@@ -348,9 +366,9 @@ def classify(symbol: str, candles: list[dict[str, Any]], settings: Settings) -> 
     vwap_position = "Above" if close > vwap else "Below" if close < vwap else "At"
 
     # All conditions use the latest completed candle (the forming candle is removed in fetch_candles).
-    if close > vwap and close > ema200 and close > selected_ema and supertrend_signal == "Bullish":
+    if close > vwap and close > ema200 and close > selected_ema and supertrend_signal == "Bullish" and close > supertrend_value:
         signal = "Buy"
-    elif close < vwap and close < ema200 and close < selected_ema and supertrend_signal == "Bearish":
+    elif close < vwap and close < ema200 and close < selected_ema and supertrend_signal == "Bearish" and close < supertrend_value:
         signal = "Sell"
     else:
         signal = "Neutral"
@@ -761,7 +779,7 @@ def _parse_delta_order_response(response: Any) -> tuple[str, str, dict[str, Any]
 
 
 async def _submit_signal_order(symbol: str, side: str, reference_price: float, config: dict[str, Any]) -> dict[str, Any]:
-    """Submit at most two capped IOC entries, then protect the actual filled position."""
+    """Submit up to three capped IOC entries, then protect the actual filled position."""
     if trade_client is None:
         raise RuntimeError("Delta account disconnected before order placement.")
     environment = (credentials or {}).get("environment", "india")
@@ -837,7 +855,7 @@ async def _submit_signal_order(symbol: str, side: str, reference_price: float, c
     accepted_order = None
     filled_size = 0
     average_fill = Decimal("0")
-    attempts = (Decimal("0.0005"), Decimal("0.0010"))
+    attempts = (Decimal("0.0005"), Decimal("0.0010"), Decimal("0.0020"))
 
     for attempt_index, cap_fraction in enumerate(attempts, start=1):
         if not auto_execution["armed"] or trade_client is None:
@@ -911,7 +929,7 @@ async def _submit_signal_order(symbol: str, side: str, reference_price: float, c
             raise UnverifiedOrderError(symbol, order_id, detail) from exc
 
         add_log(
-            f"{symbol} {side.upper()} IOC attempt {attempt_index}/2: limit {limit_price}, "
+            f"{symbol} {side.upper()} IOC attempt {attempt_index}/3: limit {limit_price}, "
             f"LTP {current_ltp}, state {order_state}, filled {this_filled}/{quantity}.",
             "info",
         )
@@ -923,10 +941,12 @@ async def _submit_signal_order(symbol: str, side: str, reference_price: float, c
             # A partial IOC fill is protected as-is; its unfilled remainder is cancelled by IOC.
             break
         if attempt_index == 1:
-            add_log(f"{symbol}: first IOC attempt had zero fill; trying final 0.10% cap.", "warning")
+            add_log(f"{symbol}: first IOC attempt had zero fill; trying second 0.10% cap.", "warning")
+        elif attempt_index == 2:
+            add_log(f"{symbol}: second IOC attempt had zero fill; trying final 0.20% cap.", "warning")
 
     if filled_size == 0 or accepted_order_id is None:
-        detail = f"{symbol} {side.upper()} skipped: both capped IOC attempts had zero fill; no pending order remains."
+        detail = f"{symbol} {side.upper()} skipped: all three capped IOC attempts had zero fill; no pending order remains."
         add_order_event(symbol, side, "Skipped", detail)
         add_log(detail, "warning")
         return {"status": "skipped", "order_id": None, "quantity": 0}
@@ -968,26 +988,126 @@ async def _submit_signal_order(symbol: str, side: str, reference_price: float, c
         "take_profit_order": {"order_type": "market_order", "stop_price": str(target)},
         "bracket_stop_trigger_method": "last_traded_price",
     }
-    try:
-        bracket_response = await run_trade_call(
-            trade_client._private_request, "POST", "/v2/orders/bracket", bracket_payload
-        )
-        if not isinstance(bracket_response, dict) or bracket_response.get("success") is not True:
-            raise RuntimeError("Delta did not confirm bracket creation.")
+    bracket_verified = False
+    bracket_post_attempted = False
+    bracket_errors: list[str] = []
+
+    def price_matches(actual: Any, expected: Decimal) -> bool:
+        try:
+            return Decimal(str(actual)) == expected
+        except Exception:
+            return False
+
+    for bracket_attempt in range(1, 4):
+        # Always inspect Delta first. Never POST another bracket while an existing
+        # bracket/stop leg is visible; this avoids duplicate bracket requests.
+        try:
+            live_orders = await run_trade_call(trade_client.get_open_orders, int(product_id))
+            try:
+                parent_order = await run_trade_call(trade_client.get_order, accepted_order_id)
+                if isinstance(parent_order, dict):
+                    live_orders.append(parent_order)
+            except Exception as exc:
+                bracket_errors.append(
+                    f"attempt {bracket_attempt}: parent order bracket details unavailable: {str(exc)[:120]}"
+                )
+
+            sl_found = False
+            tp_found = False
+            protective_state_present = False
+            for live_order in live_orders:
+                if int(live_order.get("product_id") or product_id) != int(product_id):
+                    continue
+                order_type = live_order.get("stop_order_type")
+                if order_type in {"stop_loss_order", "take_profit_order"} or live_order.get("bracket_order") is True:
+                    protective_state_present = True
+                if order_type == "stop_loss_order" and price_matches(live_order.get("stop_price"), stop_loss):
+                    sl_found = True
+                elif order_type == "take_profit_order" and price_matches(live_order.get("stop_price"), target):
+                    tp_found = True
+
+                if live_order.get("bracket_order") is True:
+                    if price_matches(live_order.get("bracket_stop_loss_price"), stop_loss):
+                        sl_found = True
+                    if price_matches(live_order.get("bracket_take_profit_price"), target):
+                        tp_found = True
+
+            if sl_found and tp_found:
+                bracket_verified = True
+                break
+
+            bracket_errors.append(
+                f"attempt {bracket_attempt}: Delta shows SL={'yes' if sl_found else 'no'}, "
+                f"TP={'yes' if tp_found else 'no'}"
+            )
+        except Exception as exc:
+            # If Delta state cannot be read, do not risk a duplicate POST.
+            bracket_errors.append(
+                f"attempt {bracket_attempt}: could not read existing Delta bracket state: {str(exc)[:160]}"
+            )
+            protective_state_present = True
+
+        # Only create a bracket when Delta confirms that no protective bracket/leg
+        # exists. If a partial/mismatched bracket is visible, wait and re-check it;
+        # never send a second bracket POST over an existing one.
+        if not bracket_verified and not protective_state_present and not bracket_post_attempted:
+            try:
+                # Mark before sending: even a timeout/error can mean Delta accepted
+                # the request. Never blindly repeat an ambiguous bracket POST.
+                bracket_post_attempted = True
+                bracket_response = await run_trade_call(
+                    trade_client._private_request, "POST", "/v2/orders/bracket", bracket_payload
+                )
+                if not isinstance(bracket_response, dict) or bracket_response.get("success") is not True:
+                    raise RuntimeError("Delta did not confirm bracket creation.")
+            except Exception as exc:
+                bracket_errors.append(f"attempt {bracket_attempt}: {str(exc)[:180]}")
+
+        if bracket_attempt < 3:
+            await asyncio.sleep(0.75)
+
+    if bracket_verified:
         position = await run_trade_call(trade_client.get_position, int(product_id))
         live_size = int(float(position.get("size") or 0))
         expected_sign = 1 if side == "buy" else -1
         if live_size == 0 or (1 if live_size > 0 else -1) != expected_sign:
-            raise RuntimeError(f"Delta live position size {live_size} does not confirm the filled {side} position.")
-    except Exception as exc:
+            bracket_verified = False
+            bracket_errors.append(
+                f"Delta live position size {live_size} does not confirm the filled {side} position"
+            )
+
+    if not bracket_verified:
+        reason = "; ".join(bracket_errors[-3:]) or "Delta did not confirm both protective orders."
         detail = (
-            f"Entry {accepted_order_id} filled {filled_size}/{quantity}, but live SL/TP bracket "
-            f"could not be confirmed. This symbol is blocked; check/close the position in Delta immediately. "
-            f"Reason: {str(exc)[:140]}"
+            f"Entry {accepted_order_id} filled {filled_size}/{quantity}, but SL and TP were not both "
+            f"confirmed by Delta after 3 attempts. Emergency reduce-only IOC close will be attempted. "
+            f"Reason: {reason[:420]}"
         )
         add_order_event(symbol, side, "Unverified", detail, accepted_order_id)
         add_log(detail, "error")
-        raise UnverifiedOrderError(symbol, accepted_order_id, detail) from exc
+        try:
+            await _emergency_close_unprotected_entry(symbol, int(product_id))
+        except Exception as close_exc:
+            blocked_detail = (
+                f"{detail} Emergency close also failed: {str(close_exc)[:220]}. "
+                "This symbol is blocked; immediately manage the open position in Delta."
+            )
+            add_log(blocked_detail, "error")
+            raise UnverifiedOrderError(symbol, accepted_order_id, blocked_detail) from close_exc
+
+        skipped_detail = (
+            f"{symbol} entry was closed and marked Skipped because Delta did not confirm both SL and TP "
+            f"after 3 attempts. {reason[:300]}"
+        )
+        add_order_event(symbol, side, "Skipped", skipped_detail, accepted_order_id)
+        add_log(skipped_detail, "warning")
+        return {
+            "status": "skipped",
+            "order_id": accepted_order_id,
+            "quantity": 0,
+            "requested_quantity": quantity,
+            "reason": "Delta did not confirm both SL and TP after 3 attempts; entry closed.",
+        }
 
     detail = (
         f"{filled_size}/{quantity} contract(s) filled at average {average_fill}; "
@@ -1099,6 +1219,72 @@ async def _close_symbol_position(symbol: str, product_id: int) -> None:
                 "warning",
             )
             await asyncio.sleep(2.0)
+
+
+async def _emergency_close_unprotected_entry(symbol: str, product_id: int, max_attempts: int = 3) -> None:
+    """Make bounded reduce-only IOC attempts for an entry that lacks confirmed SL+TP."""
+    last_error = "Delta position did not become flat."
+    for attempt in range(1, max_attempts + 1):
+        if trade_client is None:
+            raise RuntimeError("Delta disconnected during emergency close.")
+        try:
+            position = await run_trade_call(trade_client.get_position, product_id)
+            size = int(float(position.get("size") or 0))
+            if size == 0:
+                add_log(f"{symbol}: emergency close verified; Delta confirms zero position size.", "success")
+                return
+
+            close_side = "sell" if size > 0 else "buy"
+            payload = {
+                "product_id": product_id,
+                "product_symbol": symbol,
+                "size": abs(size),
+                "side": close_side,
+                "order_type": "market_order",
+                "time_in_force": "ioc",
+                "mmp": "disabled",
+                "post_only": False,
+                "reduce_only": True,
+                "client_order_id": f"sl{int(time.time() * 1000)}{attempt}"[:32],
+                "cancel_orders_accepted": False,
+            }
+            response = await run_trade_call(
+                trade_client._private_request, "POST", "/v2/orders", payload
+            )
+            close_id, _, _ = _parse_delta_order_response(response)
+            add_order_event(
+                symbol, close_side, "Closing",
+                f"Emergency reduce-only IOC close attempt {attempt}/{max_attempts}.", close_id,
+            )
+            await asyncio.sleep(0.75)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            last_error = str(exc)[:200]
+            add_log(
+                f"{symbol}: emergency reduce-only IOC close attempt {attempt}/{max_attempts} failed: {last_error}",
+                "error",
+            )
+            if attempt < max_attempts:
+                await asyncio.sleep(0.5)
+
+    # One final exchange-side position read is required before declaring failure.
+    try:
+        position = await run_trade_call(trade_client.get_position, product_id)
+        if int(float(position.get("size") or 0)) == 0:
+            add_log(f"{symbol}: emergency close verified; Delta confirms zero position size.", "success")
+            return
+        last_error = f"Delta still reports open position size {position.get('size')}."
+    except Exception as exc:
+        last_error = f"Final position verification failed: {str(exc)[:160]}"
+
+    critical = (
+        f"CRITICAL: {symbol} remains unprotected after SL/TP verification failure. "
+        f"Emergency reduce-only IOC close was not confirmed after {max_attempts} attempts. "
+        f"{last_error} Symbol is blocked; immediately manage the position in Delta."
+    )
+    add_log(critical, "error")
+    raise RuntimeError(critical)
 
 
 async def process_auto_signals(rows: list[dict[str, Any]]) -> None:
