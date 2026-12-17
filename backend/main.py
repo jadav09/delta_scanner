@@ -803,6 +803,12 @@ def _parse_delta_order_response(response: Any) -> tuple[str, str, dict[str, Any]
     return str(order_id), state, order
 
 
+def _ioc_retry_wait_seconds(attempt_index: int, first_attempt_started: float, now: float) -> float:
+    """Keep zero-fill retries on a 0, 5, 10-second schedule from attempt one."""
+    target_offset = (attempt_index - 1) * 5.0
+    return max(0.0, target_offset - (now - first_attempt_started))
+
+
 async def _submit_signal_order(symbol: str, side: str, reference_price: float, config: dict[str, Any]) -> dict[str, Any]:
     """Submit up to three capped IOC entries, then protect the actual filled position."""
     if trade_client is None:
@@ -881,8 +887,15 @@ async def _submit_signal_order(symbol: str, side: str, reference_price: float, c
     filled_size = 0
     average_fill = Decimal("0")
     attempts = (Decimal("0.0005"), Decimal("0.0010"), Decimal("0.0020"))
+    first_attempt_started: float | None = None
 
     for attempt_index, cap_fraction in enumerate(attempts, start=1):
+        if attempt_index > 1 and first_attempt_started is not None:
+            wait_seconds = _ioc_retry_wait_seconds(
+                attempt_index, first_attempt_started, time.monotonic()
+            )
+            if wait_seconds > 0:
+                await asyncio.sleep(wait_seconds)
         if not auto_execution["armed"] or trade_client is None:
             raise RuntimeError("Auto execution was stopped before the order could be submitted.")
         current_ltp, best_ask, best_bid = await live_market_snapshot()
@@ -913,6 +926,8 @@ async def _submit_signal_order(symbol: str, side: str, reference_price: float, c
             "client_order_id": f"ji{int(time.time() * 1000)}{attempt_index}"[:32],
             "cancel_orders_accepted": False,
         }
+        if attempt_index == 1:
+            first_attempt_started = time.monotonic()
         try:
             response = await run_trade_call(
                 trade_client._private_request, "POST", "/v2/orders", payload
@@ -966,9 +981,15 @@ async def _submit_signal_order(symbol: str, side: str, reference_price: float, c
             # A partial IOC fill is protected as-is; its unfilled remainder is cancelled by IOC.
             break
         if attempt_index == 1:
-            add_log(f"{symbol}: first IOC attempt had zero fill; trying second 0.10% cap.", "warning")
+            add_log(
+                f"{symbol}: first IOC attempt had zero fill; second 0.10% cap scheduled at 5 seconds.",
+                "warning",
+            )
         elif attempt_index == 2:
-            add_log(f"{symbol}: second IOC attempt had zero fill; trying final 0.20% cap.", "warning")
+            add_log(
+                f"{symbol}: second IOC attempt had zero fill; final 0.20% cap scheduled at 10 seconds.",
+                "warning",
+            )
 
     if filled_size == 0 or accepted_order_id is None:
         detail = f"{symbol} {side.upper()} skipped: all three capped IOC attempts had zero fill; no pending order remains."
