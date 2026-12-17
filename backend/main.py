@@ -292,10 +292,7 @@ def _ema_series(values: list[float], period: int) -> list[float]:
 
 
 def _supertrend(candles: list[dict[str, Any]], period: int, multiplier: float) -> tuple[float, str]:
-    """Return the latest completed-candle Supertrend using Wilder ATR and standard band flips."""
-    if period < 1 or len(candles) < period + 1:
-        raise ValueError("Not enough candle history for Supertrend")
-
+    """Return the latest Supertrend line and direction using Wilder ATR."""
     true_ranges: list[float] = []
     for index, candle in enumerate(candles):
         high = float(candle["high"])
@@ -306,16 +303,16 @@ def _supertrend(candles: list[dict[str, Any]], period: int, multiplier: float) -
             previous_close = float(candles[index - 1]["close"])
             true_ranges.append(max(high - low, abs(high - previous_close), abs(low - previous_close)))
 
-    # Wilder ATR starts from the SMA of the first period true ranges.
-    atr = sum(true_ranges[:period]) / period
-    first_index = period - 1
-    first_mid = (float(candles[first_index]["high"]) + float(candles[first_index]["low"])) / 2
-    final_upper = first_mid + multiplier * atr
-    final_lower = first_mid - multiplier * atr
+    if len(true_ranges) < period + 1:
+        raise ValueError("Not enough candle history for Supertrend")
 
-    # Standard Supertrend starts in the upper-band (downtrend) state until price flips it.
-    direction = 1  # 1 = bearish/upper band, -1 = bullish/lower band
-    for index in range(first_index + 1, len(candles)):
+    atr = sum(true_ranges[1:period + 1]) / period
+    middle = (float(candles[period]["high"]) + float(candles[period]["low"])) / 2
+    final_upper = middle + multiplier * atr
+    final_lower = middle - multiplier * atr
+    direction = 1
+
+    for index in range(period + 1, len(candles)):
         atr = (atr * (period - 1) + true_ranges[index]) / period
         candle = candles[index]
         previous = candles[index - 1]
@@ -328,15 +325,15 @@ def _supertrend(candles: list[dict[str, Any]], period: int, multiplier: float) -
         next_upper = basic_upper if basic_upper < final_upper or previous_close > final_upper else final_upper
         next_lower = basic_lower if basic_lower > final_lower or previous_close < final_lower else final_lower
 
-        if direction == 1:
-            direction = -1 if close > next_upper else 1
-        else:
-            direction = 1 if close < next_lower else -1
+        if direction == 1 and close < next_lower:
+            direction = -1
+        elif direction == -1 and close > next_upper:
+            direction = 1
 
         final_upper, final_lower = next_upper, next_lower
 
-    line = final_lower if direction == -1 else final_upper
-    return line, "Bullish" if direction == -1 else "Bearish"
+    line = final_lower if direction == 1 else final_upper
+    return line, "Bullish" if direction == 1 else "Bearish"
 
 
 def classify(symbol: str, candles: list[dict[str, Any]], settings: Settings) -> dict[str, Any]:
@@ -366,9 +363,9 @@ def classify(symbol: str, candles: list[dict[str, Any]], settings: Settings) -> 
     vwap_position = "Above" if close > vwap else "Below" if close < vwap else "At"
 
     # All conditions use the latest completed candle (the forming candle is removed in fetch_candles).
-    if close > vwap and close > ema200 and close > selected_ema and supertrend_signal == "Bullish" and close > supertrend_value:
+    if close > vwap and close > ema200 and close > selected_ema and supertrend_signal == "Bullish":
         signal = "Buy"
-    elif close < vwap and close < ema200 and close < selected_ema and supertrend_signal == "Bearish" and close < supertrend_value:
+    elif close < vwap and close < ema200 and close < selected_ema and supertrend_signal == "Bearish":
         signal = "Sell"
     else:
         signal = "Neutral"
