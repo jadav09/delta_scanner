@@ -292,7 +292,10 @@ def _ema_series(values: list[float], period: int) -> list[float]:
 
 
 def _supertrend(candles: list[dict[str, Any]], period: int, multiplier: float) -> tuple[float, str]:
-    """Return the latest Supertrend line and direction using Wilder ATR."""
+    """Return the latest completed-candle Supertrend using Wilder ATR and standard band flips."""
+    if period < 1 or len(candles) < period + 1:
+        raise ValueError("Not enough candle history for Supertrend")
+
     true_ranges: list[float] = []
     for index, candle in enumerate(candles):
         high = float(candle["high"])
@@ -303,16 +306,16 @@ def _supertrend(candles: list[dict[str, Any]], period: int, multiplier: float) -
             previous_close = float(candles[index - 1]["close"])
             true_ranges.append(max(high - low, abs(high - previous_close), abs(low - previous_close)))
 
-    if len(true_ranges) < period + 1:
-        raise ValueError("Not enough candle history for Supertrend")
+    # Wilder ATR starts from the SMA of the first period true ranges.
+    atr = sum(true_ranges[:period]) / period
+    first_index = period - 1
+    first_mid = (float(candles[first_index]["high"]) + float(candles[first_index]["low"])) / 2
+    final_upper = first_mid + multiplier * atr
+    final_lower = first_mid - multiplier * atr
 
-    atr = sum(true_ranges[1:period + 1]) / period
-    middle = (float(candles[period]["high"]) + float(candles[period]["low"])) / 2
-    final_upper = middle + multiplier * atr
-    final_lower = middle - multiplier * atr
-    direction = 1
-
-    for index in range(period + 1, len(candles)):
+    # Standard Supertrend starts in the upper-band (downtrend) state until price flips it.
+    direction = 1  # 1 = bearish/upper band, -1 = bullish/lower band
+    for index in range(first_index + 1, len(candles)):
         atr = (atr * (period - 1) + true_ranges[index]) / period
         candle = candles[index]
         previous = candles[index - 1]
@@ -325,18 +328,18 @@ def _supertrend(candles: list[dict[str, Any]], period: int, multiplier: float) -
         next_upper = basic_upper if basic_upper < final_upper or previous_close > final_upper else final_upper
         next_lower = basic_lower if basic_lower > final_lower or previous_close < final_lower else final_lower
 
-        if direction == 1 and close < next_lower:
-            direction = -1
-        elif direction == -1 and close > next_upper:
-            direction = 1
+        if direction == 1:
+            direction = -1 if close > next_upper else 1
+        else:
+            direction = 1 if close < next_lower else -1
 
         final_upper, final_lower = next_upper, next_lower
 
-    line = final_lower if direction == 1 else final_upper
-    return line, "Bullish" if direction == 1 else "Bearish"
+    line = final_lower if direction == -1 else final_upper
+    return line, "Bullish" if direction == -1 else "Bearish"
 
 
-def classify(symbol: str, candles: list[dict[str, Any]], settings: Settings) -> dict[str, Any]:
+def classify(symbol: str, candles: list[dict[str, Any]], settings: Settings, volume_candles: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     candles.sort(key=lambda candle: int(candle["time"]))
     closes = [float(candle["close"]) for candle in candles]
     current = candles[-1]
@@ -349,23 +352,24 @@ def classify(symbol: str, candles: list[dict[str, Any]], settings: Settings) -> 
         candles, settings.supertrend_atr_period, settings.supertrend_multiplier
     )
 
-    # Session VWAP uses UTC-day candles and volume-weighted typical prices.
+    # VWAP retains the existing traded-price OHLC + traded-volume calculation.
+    volume_candles = sorted(volume_candles or candles, key=lambda item: int(item["time"]))
     session_date = datetime.fromtimestamp(int(current["time"]), timezone.utc).date()
-    session_candles = [item for item in candles if datetime.fromtimestamp(int(item["time"]), timezone.utc).date() == session_date]
-    weighted_volume = sum(((float(item["high"]) + float(item["low"]) + float(item["close"])) / 3) * float(item.get("volume", 0)) for item in session_candles)
-    total_volume = sum(float(item.get("volume", 0)) for item in session_candles)
+    session_candles = [item for item in volume_candles if datetime.fromtimestamp(int(item["time"]), timezone.utc).date() == session_date]
+    weighted_volume = sum(((float(item["high"]) + float(item["low"]) + float(item["close"])) / 3) * float(item.get("volume") or 0) for item in session_candles)
+    total_volume = sum(float(item.get("volume") or 0) for item in session_candles)
     vwap = weighted_volume / total_volume if total_volume else close
     previous_date = datetime.fromtimestamp(int(previous["time"]), timezone.utc).date()
-    previous_session = [item for item in candles[:-1] if datetime.fromtimestamp(int(item["time"]), timezone.utc).date() == previous_date]
-    prev_volume = sum(float(item.get("volume", 0)) for item in previous_session)
-    prev_vwap = (sum(((float(item["high"]) + float(item["low"]) + float(item["close"])) / 3) * float(item.get("volume", 0)) for item in previous_session) / prev_volume) if prev_volume else float(previous["close"])
+    previous_session = [item for item in volume_candles if int(item["time"]) < int(current["time"]) and datetime.fromtimestamp(int(item["time"]), timezone.utc).date() == previous_date]
+    prev_volume = sum(float(item.get("volume") or 0) for item in previous_session)
+    prev_vwap = (sum(((float(item["high"]) + float(item["low"]) + float(item["close"])) / 3) * float(item.get("volume") or 0) for item in previous_session) / prev_volume) if prev_volume else float(previous["close"])
     vwap_cross = "Above" if float(previous["close"]) <= prev_vwap and close > vwap else "Below" if float(previous["close"]) >= prev_vwap and close < vwap else "None"
     vwap_position = "Above" if close > vwap else "Below" if close < vwap else "At"
 
     # All conditions use the latest completed candle (the forming candle is removed in fetch_candles).
-    if close > vwap and close > ema200 and close > selected_ema and supertrend_signal == "Bullish":
+    if close > vwap and close > ema200 and close > selected_ema and supertrend_signal == "Bullish" and close > supertrend_value:
         signal = "Buy"
-    elif close < vwap and close < ema200 and close < selected_ema and supertrend_signal == "Bearish":
+    elif close < vwap and close < ema200 and close < selected_ema and supertrend_signal == "Bearish" and close < supertrend_value:
         signal = "Sell"
     else:
         signal = "Neutral"
@@ -385,7 +389,7 @@ def classify(symbol: str, candles: list[dict[str, Any]], settings: Settings) -> 
         "supertrend_signal": supertrend_signal,
         "supertrend_atr_period": settings.supertrend_atr_period,
         "supertrend_multiplier": settings.supertrend_multiplier,
-        "volume": float(current.get("volume", 0)),
+        "volume": float(next((item.get("volume") or 0 for item in volume_candles if int(item["time"]) == int(current["time"])), 0)),
         "candle": "Green" if close > open_price else "Red" if close < open_price else "Flat",
         "signal": signal,
     }
@@ -397,16 +401,40 @@ async def fetch_candles(client: httpx.AsyncClient, base_url: str, symbol: str, s
                "2h": 7200, "4h": 14400, "6h": 21600, "1d": 86400, "1w": 604800}[settings.timeframe]
     # Fetch ample history to warm up the 200 EMA and the 50-period Supertrend ATR.
     count = max(600, settings.ema_period * 3, settings.supertrend_atr_period * 5) + 20
-    response = await client.get(f"{base_url}/v2/history/candles", params={"resolution": settings.timeframe,
-        "symbol": symbol, "start": now - count * seconds, "end": now}, timeout=12)
-    response.raise_for_status()
-    payload = response.json()
-    candles = payload.get("result", [])
-    # Only use completed candles; evaluate their VWAP position at candle close.
-    candles = [candle for candle in candles if int(candle["time"]) + seconds <= now]
+    common_params = {"resolution": settings.timeframe,
+                     "start": now - count * seconds, "end": now}
+    mark_params = {**common_params, "symbol": f"MARK:{symbol}"}
+    traded_params = {**common_params, "symbol": symbol}
+
+    mark_response, traded_response = await asyncio.gather(
+        client.get(f"{base_url}/v2/history/candles", params=mark_params, timeout=12),
+        client.get(f"{base_url}/v2/history/candles", params=traded_params, timeout=12),
+    )
+    mark_response.raise_for_status()
+    traded_response.raise_for_status()
+
+    mark_payload = mark_response.json()
+    traded_payload = traded_response.json()
+    mark_raw = mark_payload.get("result", [])
+    traded_raw = traded_payload.get("result", [])
+
+    # Keep completed candles and attach traded volume only to matching timestamps.
+    mark_by_time = {
+        int(candle["time"]): candle for candle in mark_raw
+        if int(candle["time"]) + seconds <= now
+    }
+    traded_by_time = {
+        int(candle["time"]): candle for candle in traded_raw
+        if int(candle["time"]) + seconds <= now
+    }
+    common_times = sorted(set(mark_by_time) & set(traded_by_time))
+    candles = [mark_by_time[t] for t in common_times]
+    volume_candles = [traded_by_time[t] for t in common_times]
+
     if len(candles) < max(200, settings.ema_period, settings.supertrend_atr_period + 2) + 2:
-        raise ValueError("Not enough candle history for EMA 200 and Supertrend")
-    return classify(symbol, candles, settings)
+        raise ValueError("Not enough matching MARK and traded candle history for EMA 200 and Supertrend")
+
+    return classify(symbol, candles, settings, volume_candles)
 
 
 async def validate_futures_market(client: httpx.AsyncClient, base_url: str, symbol: str) -> tuple[bool, str]:
@@ -976,14 +1004,14 @@ async def _submit_signal_order(symbol: str, side: str, reference_price: float, c
             f"tick-rounded target {actual_tp_pct:.5f}% is outside the agreed range for {target_pct}%"
         )
 
-    # Delta's exchange-side position bracket triggers from live last-traded-price,
-    # independently of scanner candle closes. Both exits are market orders.
+    # Delta's exchange-side position bracket triggers from Mark Price.
+    # Both exits are market orders.
     bracket_payload = {
         "product_id": int(product_id),
         "product_symbol": symbol,
         "stop_loss_order": {"order_type": "market_order", "stop_price": str(stop_loss)},
         "take_profit_order": {"order_type": "market_order", "stop_price": str(target)},
-        "bracket_stop_trigger_method": "last_traded_price",
+        "bracket_stop_trigger_method": "mark_price",
     }
     bracket_verified = False
     bracket_post_attempted = False
